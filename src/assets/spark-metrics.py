@@ -214,6 +214,11 @@ def vllm_instances(status):
     return [m for m in status.get("models") or [] if isinstance(m, dict) and m.get("engine") == "vllm"]
 
 
+def serves_vllm_metrics(model):
+    """System One has its own server; chat and OCR models are plain vLLM servers."""
+    return model.get("api") != "systemone"
+
+
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -230,7 +235,7 @@ def describe(model, fetch, timeout):
     item = {key: model.get(key) for key in STATUS_FIELDS}
     item["instance"] = instance_id(model)
     item["vllm"] = None
-    if model.get("api", "chat") != "chat":
+    if not serves_vllm_metrics(model):
         item["metrics_skipped"] = "api %s does not expose vLLM metrics" % model.get("api")
         return item
     try:
@@ -347,7 +352,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             payload["instance"] = instance
             return self._send(200, payload)
         model = next(m for m in vllm_instances(status) if name in (instance_id(m), m.get("container")))
-        if model.get("api", "chat") != "chat":
+        if not serves_vllm_metrics(model):
             return self._send(404, {"error": "api %s does not expose vLLM metrics" % model.get("api"), "instance": name})
         try:
             text = server.fetch(endpoint_port(model.get("endpoint")), server.timeout_seconds)

@@ -735,6 +735,8 @@ cmd_architecture() {
     build_launch reads run_backend_vllm locals and rebuilds docker args.
     a vLLM instance is identified by its spark.instance label, not its model;
     the default instance keeps spark-vllm-<slug> and route vllm/<model>.
+    the ocr instance (label spark.api=ocr) runs beside the chat model; commands
+    that default to the only model skip it, and it is never LiteLLM main.
     setup steps must use ctx_* helpers so local and remote stay equivalent.
     workspace repair delegates model and LiteLLM recovery to spark repair.
     workspace setup --check and doctor must stay read-only.
@@ -775,7 +777,8 @@ cmd_help() {
     alias            Save, inspect, and restore launch aliases
     calibrate <model> Measure launch configs and save the fastest one
     benchmark         Benchmark a running vLLM model with GuideLLM
-    stop [<instance>] Stop an instance or model (no arg: the only one; --all: every one)
+    stop [<instance>] Stop an instance or model (no arg: the only one besides
+                     the OCR; --all: every one, OCR included)
     pull <model|bundle> Download a model or the pinned target of a bundle
     list             List downloaded models
     rm <model> [...] Remove downloaded model(s)

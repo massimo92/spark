@@ -61,13 +61,15 @@ cmd_run_help() {
   Captured aliases replay their recorded vLLM arguments, tool flags included;
   recapture one to change its tool calling.
   An alias runs as the instance named after it (route vllm/<alias>). When its
-  saved port is taken by another instance, Spark picks the next free port;
-  an explicit --port still wins.
+  saved port is taken, by another instance or by anything else on this host,
+  Spark picks the next free port; an explicit --port still wins.
 
   Bundles declare their target, drafter, Docker build, defaults, and extra
   flags. Example: spark run qwen38-dflash2-lookup --lookup false
   Decision bundles expose /v1/systemone instead of chat completions.
   Example: spark run clef-flash-nvfp4 (cannot be used with --main).
+  The document OCR bundle runs beside the chat model and never as --main:
+    spark run paddleocr-vl --name ocr             -> ocr             vllm/ocr
 
 EOF
 }
@@ -168,6 +170,7 @@ cmd_run() {
   fi
   [[ -n "$(run_passthrough_value --port)" ]] && port_explicit=1
   if [[ "$publish_main" == "1" ]]; then
+    die_if_ocr_main "$model" "$RUN_INSTANCE_NAME"
     [[ "$dry_run" == "0" ]] || die "Cannot combine --main with --dry-run/--explain"
     [[ "$no_wait" == "0" ]] || die "Cannot combine --main with --no-wait"
     [[ "$tail_logs" == "0" ]] || die "Cannot combine --main with --tail"
@@ -248,6 +251,15 @@ run_passthrough_value() {
   printf '%s' "$value"
 }
 
+# Refuse the OCR as LiteLLM main before anything is stopped, built or launched.
+die_if_ocr_main() {
+  local ref
+  for ref in "$@"; do
+    ! main_target_is_ocr "$BACKEND" "$ref" \
+      || die "OCR models cannot be the chat main model" "Launch without --main; clients use its own LiteLLM route."
+  done
+}
+
 confirm_rollback_main() {
   local answer=""
   printf "  Rollback previous main model? [Y/n] "
@@ -258,6 +270,8 @@ confirm_rollback_main() {
 rollback_main_vllm() {
   local definition="$1" model="$2" old_config="$3" gateway_was_running="$4" instance="${5:-}"
   local -a name_args=()
+  # Restoring the model matters more than its old port, which may be taken now.
+  local RUN_ALIAS_PORT_SOFT=1
   [[ -z "$instance" ]] || name_args=(--name "$instance")
 
   if is_interactive; then
@@ -295,6 +309,7 @@ run_main_replacement_vllm() {
   target_instance="${RUN_INSTANCE_NAME:-}"
   [[ -n "$target_instance" ]] || target_instance=$(default_instance_name "$target_model")
   target_route=$(instance_route_name "$target_model" "$target_instance")
+  die_if_ocr_main "$target_model" "$target_route"
 
   config=$(gateway_load_config)
   old_config="$config"
@@ -318,7 +333,8 @@ run_main_replacement_vllm() {
 
   # A vLLM main target is replaceable only when it maps to a live, managed
   # container. Refuse to stop anything when the route is stale or unmanaged.
-  if [[ "$old_provider" == "vllm" && -n "$old_model" ]]; then
+  # A main left on the OCR is only overwritten: the OCR keeps running.
+  if [[ "$old_provider" == "vllm" && -n "$old_model" ]] && ! main_target_is_ocr vllm "$old_model"; then
     old_row=$(main_ref_row "$old_model" || true)
     old_name=$(cut -f1 <<<"$old_row")
     old_served=$(cut -f2 <<<"$old_row")
@@ -363,6 +379,7 @@ run_main_replacement_vllm() {
 run_publish_main() {
   local model="$1" config old_config port name row
 
+  die_if_ocr_main "$model"
   config=$(gateway_load_config)
   old_config="$config"
 
@@ -1027,7 +1044,10 @@ run_captured_vllm_definition() {
   local ALIAS_VLLM_ARGS_JSON ALIAS_VLLM_IMAGE ALIAS_VLLM_IMAGE_ID ALIAS_VLLM_ENTRYPOINT ALIAS_VLLM_ENV_JSON override_port=""
   # Captured launches replay every flag, so none of them names the instance:
   # it is the default instance of the model unless --name (or an alias) says so.
-  local RUN_INSTANCE_NAME="" RUN_PORT_SOFT="${RUN_ALIAS_PORT_SOFT:-0}"
+  # The captured port is a preference; only an explicit --port is a demand.
+  local RUN_INSTANCE_NAME="" RUN_PORT_SOFT=1
+  # Neither unset (workspace restart) nor those of the launch being rolled back.
+  local -a vllm_passthrough_args=()
   local BUNDLE_ACTIVE=0 BUNDLE_ACTIVE_NAME="" BUNDLE_ACTIVE_HASH="" BUNDLE_TARGET_REVISION=""
   local BUNDLE_MODEL_PATH="" BUNDLE_MODEL_LOAD_PATH="" BUNDLE_ARTIFACT_KEY=""
   local BUNDLE_KV_ESTIMATOR="" BUNDLE_WEIGHTS_GB="" BUNDLE_RUNTIME_OVERHEAD_GB=""
@@ -1916,6 +1936,9 @@ run_backend_vllm() {
     0) MTP_ENABLED=0; MTP_DECIDED=1 ;;
   esac
 
+  # Launched without its bundle, the OCR model is still not a chat model.
+  [[ "$model" != "$OCR_MODEL" ]] || BUNDLE_API_KIND=ocr
+
   local cname CAPACITY_RECLAIM_GB=0 instance route
   instance="${RUN_INSTANCE_NAME:-}"
   [[ -n "$instance" ]] || instance=$(default_instance_name "$model")
@@ -1925,12 +1948,13 @@ run_backend_vllm() {
 
   # Is this instance already running? One model may run as several instances;
   # only the same instance name (or its container name) collides.
-  local existing existing_row existing_model="" existing_instance=""
+  local existing existing_row existing_model="" existing_instance="" existing_port=""
   existing_row=$(list_managed_containers | awk -F'\t' -v i="$instance" -v c="$cname" \
     '$7 == i || $1 == c {print; exit}')
   existing=$(cut -f1 <<<"$existing_row")
   existing_model=$(cut -f2 <<<"$existing_row")
   existing_instance=$(cut -f7 <<<"$existing_row")
+  existing_port=$(cut -f3 <<<"$existing_row")
   [[ -z "$existing" ]] && docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$" && existing="$cname"
   if [[ -n "$existing" && "$dry_run" != "1" ]]; then
     if [[ "$force" == "1" ]]; then
@@ -2073,19 +2097,27 @@ run_backend_vllm() {
   verify_capacity "$NEED_GB" "$cname" "$dry_run" "$mem" "$model" "${model_path}/config.json"
   validate_profile_values
 
-  # Assign a port (auto unless --port given). Reject collisions with live models.
+  # Assign a port (auto unless --port given). Reject one that another model or
+  # anything outside Spark holds: a foreign server would answer the readiness
+  # probe. The instance this launch replaces frees its own port.
+  local port_holder=""
   if [[ -z "$port" ]]; then
     port=$(next_free_port "$DEFAULT_PORT")
   elif list_managed_containers | awk -F'\t' -v p="$port" -v c="$existing" '$3 == p && $1 != c {found=1} END {exit !found}'; then
+    port_holder="another instance"
+  elif [[ -z "$existing" || ( -n "$existing_port" && "$existing_port" != "$port" ) ]] && port_in_use "$port"; then
+    port_holder="a process or container outside Spark"
+  fi
+  if [[ -n "$port_holder" ]]; then
     if [[ "${RUN_PORT_SOFT:-0}" == "1" ]]; then
       # A stored (alias) or bundle-default port is a preference, not a demand.
       local wanted_port="$port"
       port=$(next_free_port "$wanted_port")
-      warn "Port ${wanted_port} is used by another instance; using port ${port}. Override with --port."
+      warn "Port ${wanted_port} is used by ${port_holder}; using port ${port}. Override with --port."
     elif [[ "$dry_run" == "1" ]]; then
       warn "Port ${port} is currently used; a real launch would require a free port."
     else
-      die "Port ${port} is already used by another model" "Pick a free port or omit --port to auto-assign"
+      die "Port ${port} is already used by ${port_holder}" "Pick a free port or omit --port to auto-assign"
     fi
   fi
 
@@ -2631,7 +2663,7 @@ stop_one_container() {
   fi
 }
 
-# spark stop [<model>|--all] — no arg stops the only running model (legacy behavior).
+# spark stop [<model>|--all] — no arg stops the only running model, the OCR aside.
 # spark stop on the Ollama backend: unload models from memory (Ollama keeps them on disk).
 cmd_stop_ollama() {
   local target="$1" m loaded=()
@@ -2652,6 +2684,11 @@ cmd_stop_ollama() {
   else
     ollama stop "${loaded[0]}" >/dev/null 2>&1 && info "Unloaded ${loaded[0]}"
   fi
+}
+
+# A command without a model argument found only the OCR: name it, do not act.
+warn_only_ocr_running() {
+  warn "Only the OCR model is running. Name it explicitly: spark ${1} $(list_managed_containers | awk -F '\t' 'NR == 1 { print $7 }')"
 }
 
 cmd_stop() {
@@ -2702,14 +2739,24 @@ cmd_stop() {
     [[ -n "$name" ]] || die_no_running_instance "$target"
     stop_one_container "$name"
   else
-    # No argument: only safe when exactly one model is running.
-    if [[ ${#names[@]} -gt 1 ]]; then
+    # No argument: only safe when exactly one model is running. The OCR runs on
+    # every server, so it neither counts nor is ever stopped by omission.
+    local n
+    local -a candidates=()
+    for n in "${names[@]}"; do
+      [[ "$(model_api_kind "$n")" == ocr ]] || candidates+=("$n")
+    done
+    if [[ ${#candidates[@]} -eq 0 ]]; then
+      warn_only_ocr_running stop
+      return 0
+    fi
+    if [[ ${#candidates[@]} -gt 1 ]]; then
       err "Multiple models running — specify which to stop"
-      printf "    %s\n" "$(IFS=', '; echo "${names[*]}")"
+      printf "    %s\n" "$(IFS=', '; echo "${candidates[*]}")"
       printf "    Stop one: ${BOLD}spark stop <instance|model>${NC}   ·   Stop all: ${BOLD}spark stop --all${NC}\n"
       exit 1
     fi
-    stop_one_container "${names[0]}"
+    stop_one_container "${candidates[0]}"
   fi
 
   # Refresh the gateway so its routing reflects the remaining models.
@@ -2987,6 +3034,7 @@ status_model_runtime_state() {
   return 1
 }
 
+# Ready to chat. The OCR runs on every server, so on its own it is not enough.
 status_operational() {
   local name model port rest ready=0
   docker_running || return 1
@@ -3002,7 +3050,7 @@ status_operational() {
   local need wt kv instance route
   while IFS=$'\t' read -r name model port need wt kv instance route; do
     [[ -n "$name" ]] && model_api_ready "$port" "$(model_api_kind "$name")" && gateway_model_routed vllm "${route:-$model}" && ready=1
-  done < <(list_managed_containers)
+  done < <(list_containers_except_ocr)
   [[ "$ready" == "1" ]]
 }
 

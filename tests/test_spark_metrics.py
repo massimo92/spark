@@ -120,6 +120,15 @@ class PayloadTest(unittest.TestCase):
         # Only per-instance status fields leave the host: no gateway/provider data.
         self.assertNotIn("gateway", json.dumps(payload).replace("gateway_model", "").replace("gateway_routed", ""))
 
+    def test_ocr_model_serves_its_vllm_metrics(self):
+        port = next(iter(PAGES))
+        status = {"models": [{"engine": "vllm", "api": "ocr", "instance": "ocr",
+                              "endpoint": "http://localhost:%d/v1" % port}]}
+        item = metrics.build_payload(status, FakeFetch(), 2, "/nonexistent")["instances"][0]
+        self.assertEqual(item["api"], "ocr")
+        self.assertIsNotNone(item["vllm"])
+        self.assertNotIn("metrics_skipped", item)
+
     def test_rejects_non_local_endpoints(self):
         status = {"models": [{"engine": "vllm", "api": "chat", "instance": "x", "endpoint": "http://10.0.0.1:8000/v1"}]}
         item = metrics.build_payload(status, FakeFetch(), 2, "/nonexistent")["instances"][0]

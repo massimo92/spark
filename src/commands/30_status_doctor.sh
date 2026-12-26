@@ -96,7 +96,7 @@ stopped_container_for_ref() {
   printf '%s\n' "$cand"
 }
 
-# spark logs [<model>] [-f] — logs of a model, or the only chat model running.
+# spark logs [<model>] [-f] — logs of a model, or the only one running, the OCR aside.
 cmd_logs() {
   local follow=0 target=""
   while [[ $# -gt 0 ]]; do
@@ -130,6 +130,9 @@ cmd_logs() {
       err "Multiple models running — specify which"
       printf "    %s\n" "$(IFS=', '; echo "${names[*]}")"
       exit 1
+    elif [[ "$(count_running_vllm_models)" -gt 0 ]]; then
+      warn_only_ocr_running logs
+      return 0
     else
       name="$CONTAINER_NAME"
     fi
