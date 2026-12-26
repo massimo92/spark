@@ -1401,12 +1401,24 @@ reserved_budget_gb() {
     END { printf "%.1f", s+0 }'
 }
 
-# True if a port is already in use (by a managed container or a host listener).
+# Host TCP ports published by any running container, Spark-managed or not, one
+# "port" or "first-last" per line. Without the userland proxy Docker publishes
+# them through NAT only, so ss and lsof show no listener.
+docker_published_ports() {
+  docker ps --format '{{.Ports}}' 2>/dev/null | tr ',' '\n' \
+    | sed -nE 's/^.*:([0-9]+(-[0-9]+)?)->[0-9-]+\/tcp.*$/\1/p' || true
+}
+
+# True if a port is already in use: by a managed container, a port any other
+# container publishes, or a host listener. Every awk reads its whole input: an
+# early exit would kill the writer with SIGPIPE, and pipefail would then report
+# a busy port as free.
 port_in_use() {
   local port="$1"
   list_managed_containers | awk -F'\t' -v p="$port" '$3 == p {found=1} END {exit !found}' && return 0
+  docker_published_ports | awk -F- -v p="$port" '$1+0 <= p+0 && p+0 <= $NF+0 {found=1} END {exit !found}' && return 0
   if command -v ss >/dev/null 2>&1; then
-    ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}$" && return 0
+    ss -ltn 2>/dev/null | awk -v p="$port" '$4 ~ ("[:.]" p "$") {found=1} END {exit !found}' && return 0
   elif command -v lsof >/dev/null 2>&1; then
     lsof -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1 && return 0
   fi
@@ -1474,6 +1486,12 @@ count_running_vllm_models() {
   list_managed_containers 2>/dev/null | awk 'NF>0{n++} END{print n+0}'
 }
 
+# True when a vLLM model other than the OCR runs. Setup installs the OCR on
+# every server, so on its own it still leaves the user without a model to use.
+non_ocr_model_running() {
+  [[ -n "$(list_containers_except_ocr)" ]]
+}
+
 count_downloaded_hf_models() {
   local n=0
   [[ -d "${HF_CACHE_DIR}/hub" ]] && n=$(find "${HF_CACHE_DIR}/hub" -maxdepth 1 -name "models--*" -type d 2>/dev/null | wc -l | tr -d ' ')
@@ -1527,7 +1545,7 @@ print_next_steps() {
   elif ! gateway_running_state; then
     lines+=("Run spark gateway start to expose the OpenAI-compatible API."); any=1
   fi
-  if [[ "$BACKEND" == "vllm" && "$(count_running_vllm_models)" -eq 0 ]]; then
+  if [[ "$BACKEND" == "vllm" ]] && ! non_ocr_model_running; then
     lines+=("Run spark models recommend, then spark run <model>."); any=1
   elif [[ "$BACKEND" == "ollama" && "$(count_loaded_ollama_models)" -eq 0 ]]; then
     lines+=("Run spark models recommend, then spark run <model>."); any=1
@@ -3116,13 +3134,15 @@ cmd_run_help() {
   Captured aliases replay their recorded vLLM arguments, tool flags included;
   recapture one to change its tool calling.
   An alias runs as the instance named after it (route vllm/<alias>). When its
-  saved port is taken by another instance, Spark picks the next free port;
-  an explicit --port still wins.
+  saved port is taken, by another instance or by anything else on this host,
+  Spark picks the next free port; an explicit --port still wins.
 
   Bundles declare their target, drafter, Docker build, defaults, and extra
   flags. Example: spark run qwen38-dflash2-lookup --lookup false
   Decision bundles expose /v1/systemone instead of chat completions.
   Example: spark run clef-flash-nvfp4 (cannot be used with --main).
+  The document OCR bundle runs beside the chat model and never as --main:
+    spark run paddleocr-vl --name ocr             -> ocr             vllm/ocr
 
 EOF
 }
@@ -3223,6 +3243,7 @@ cmd_run() {
   fi
   [[ -n "$(run_passthrough_value --port)" ]] && port_explicit=1
   if [[ "$publish_main" == "1" ]]; then
+    die_if_ocr_main "$model" "$RUN_INSTANCE_NAME"
     [[ "$dry_run" == "0" ]] || die "Cannot combine --main with --dry-run/--explain"
     [[ "$no_wait" == "0" ]] || die "Cannot combine --main with --no-wait"
     [[ "$tail_logs" == "0" ]] || die "Cannot combine --main with --tail"
@@ -3303,6 +3324,15 @@ run_passthrough_value() {
   printf '%s' "$value"
 }
 
+# Refuse the OCR as LiteLLM main before anything is stopped, built or launched.
+die_if_ocr_main() {
+  local ref
+  for ref in "$@"; do
+    ! main_target_is_ocr "$BACKEND" "$ref" \
+      || die "OCR models cannot be the chat main model" "Launch without --main; clients use its own LiteLLM route."
+  done
+}
+
 confirm_rollback_main() {
   local answer=""
   printf "  Rollback previous main model? [Y/n] "
@@ -3313,6 +3343,8 @@ confirm_rollback_main() {
 rollback_main_vllm() {
   local definition="$1" model="$2" old_config="$3" gateway_was_running="$4" instance="${5:-}"
   local -a name_args=()
+  # Restoring the model matters more than its old port, which may be taken now.
+  local RUN_ALIAS_PORT_SOFT=1
   [[ -z "$instance" ]] || name_args=(--name "$instance")
 
   if is_interactive; then
@@ -3350,6 +3382,7 @@ run_main_replacement_vllm() {
   target_instance="${RUN_INSTANCE_NAME:-}"
   [[ -n "$target_instance" ]] || target_instance=$(default_instance_name "$target_model")
   target_route=$(instance_route_name "$target_model" "$target_instance")
+  die_if_ocr_main "$target_model" "$target_route"
 
   config=$(gateway_load_config)
   old_config="$config"
@@ -3373,7 +3406,8 @@ run_main_replacement_vllm() {
 
   # A vLLM main target is replaceable only when it maps to a live, managed
   # container. Refuse to stop anything when the route is stale or unmanaged.
-  if [[ "$old_provider" == "vllm" && -n "$old_model" ]]; then
+  # A main left on the OCR is only overwritten: the OCR keeps running.
+  if [[ "$old_provider" == "vllm" && -n "$old_model" ]] && ! main_target_is_ocr vllm "$old_model"; then
     old_row=$(main_ref_row "$old_model" || true)
     old_name=$(cut -f1 <<<"$old_row")
     old_served=$(cut -f2 <<<"$old_row")
@@ -3418,6 +3452,7 @@ run_main_replacement_vllm() {
 run_publish_main() {
   local model="$1" config old_config port name row
 
+  die_if_ocr_main "$model"
   config=$(gateway_load_config)
   old_config="$config"
 
@@ -4082,7 +4117,10 @@ run_captured_vllm_definition() {
   local ALIAS_VLLM_ARGS_JSON ALIAS_VLLM_IMAGE ALIAS_VLLM_IMAGE_ID ALIAS_VLLM_ENTRYPOINT ALIAS_VLLM_ENV_JSON override_port=""
   # Captured launches replay every flag, so none of them names the instance:
   # it is the default instance of the model unless --name (or an alias) says so.
-  local RUN_INSTANCE_NAME="" RUN_PORT_SOFT="${RUN_ALIAS_PORT_SOFT:-0}"
+  # The captured port is a preference; only an explicit --port is a demand.
+  local RUN_INSTANCE_NAME="" RUN_PORT_SOFT=1
+  # Neither unset (workspace restart) nor those of the launch being rolled back.
+  local -a vllm_passthrough_args=()
   local BUNDLE_ACTIVE=0 BUNDLE_ACTIVE_NAME="" BUNDLE_ACTIVE_HASH="" BUNDLE_TARGET_REVISION=""
   local BUNDLE_MODEL_PATH="" BUNDLE_MODEL_LOAD_PATH="" BUNDLE_ARTIFACT_KEY=""
   local BUNDLE_KV_ESTIMATOR="" BUNDLE_WEIGHTS_GB="" BUNDLE_RUNTIME_OVERHEAD_GB=""
@@ -4971,21 +5009,28 @@ run_backend_vllm() {
     0) MTP_ENABLED=0; MTP_DECIDED=1 ;;
   esac
 
+  # Launched without its bundle, the OCR model is still not a chat model.
+  [[ "$model" != "$OCR_MODEL" ]] || BUNDLE_API_KIND=ocr
+
   local cname CAPACITY_RECLAIM_GB=0 instance route
   instance="${RUN_INSTANCE_NAME:-}"
   [[ -n "$instance" ]] || instance=$(default_instance_name "$model")
   is_safe_instance_name "$instance" || die "Invalid instance name: ${instance}"
+  # Clients reach the OCR as vllm/ocr: a chat model there would answer them.
+  [[ "$instance" != "$OCR_INSTANCE" || "${BUNDLE_API_KIND:-chat}" == ocr ]] \
+    || die "Instance name '${OCR_INSTANCE}' is reserved for the OCR model" "Choose another --name."
   cname=$(container_name_for_instance "$model" "$instance")
   route=$(instance_route_name "$model" "$instance")
 
   # Is this instance already running? One model may run as several instances;
   # only the same instance name (or its container name) collides.
-  local existing existing_row existing_model="" existing_instance=""
+  local existing existing_row existing_model="" existing_instance="" existing_port=""
   existing_row=$(list_managed_containers | awk -F'\t' -v i="$instance" -v c="$cname" \
     '$7 == i || $1 == c {print; exit}')
   existing=$(cut -f1 <<<"$existing_row")
   existing_model=$(cut -f2 <<<"$existing_row")
   existing_instance=$(cut -f7 <<<"$existing_row")
+  existing_port=$(cut -f3 <<<"$existing_row")
   [[ -z "$existing" ]] && docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$" && existing="$cname"
   if [[ -n "$existing" && "$dry_run" != "1" ]]; then
     if [[ "$force" == "1" ]]; then
@@ -5128,19 +5173,27 @@ run_backend_vllm() {
   verify_capacity "$NEED_GB" "$cname" "$dry_run" "$mem" "$model" "${model_path}/config.json"
   validate_profile_values
 
-  # Assign a port (auto unless --port given). Reject collisions with live models.
+  # Assign a port (auto unless --port given). Reject one that another model or
+  # anything outside Spark holds: a foreign server would answer the readiness
+  # probe. The instance this launch replaces frees its own port.
+  local port_holder=""
   if [[ -z "$port" ]]; then
     port=$(next_free_port "$DEFAULT_PORT")
   elif list_managed_containers | awk -F'\t' -v p="$port" -v c="$existing" '$3 == p && $1 != c {found=1} END {exit !found}'; then
+    port_holder="another instance"
+  elif [[ -z "$existing" || ( -n "$existing_port" && "$existing_port" != "$port" ) ]] && port_in_use "$port"; then
+    port_holder="a process or container outside Spark"
+  fi
+  if [[ -n "$port_holder" ]]; then
     if [[ "${RUN_PORT_SOFT:-0}" == "1" ]]; then
       # A stored (alias) or bundle-default port is a preference, not a demand.
       local wanted_port="$port"
       port=$(next_free_port "$wanted_port")
-      warn "Port ${wanted_port} is used by another instance; using port ${port}. Override with --port."
+      warn "Port ${wanted_port} is used by ${port_holder}; using port ${port}. Override with --port."
     elif [[ "$dry_run" == "1" ]]; then
       warn "Port ${port} is currently used; a real launch would require a free port."
     else
-      die "Port ${port} is already used by another model" "Pick a free port or omit --port to auto-assign"
+      die "Port ${port} is already used by ${port_holder}" "Pick a free port or omit --port to auto-assign"
     fi
   fi
 
@@ -5686,7 +5739,7 @@ stop_one_container() {
   fi
 }
 
-# spark stop [<model>|--all] — no arg stops the only running model (legacy behavior).
+# spark stop [<model>|--all] — no arg stops the only running model, the OCR aside.
 # spark stop on the Ollama backend: unload models from memory (Ollama keeps them on disk).
 cmd_stop_ollama() {
   local target="$1" m loaded=()
@@ -5707,6 +5760,11 @@ cmd_stop_ollama() {
   else
     ollama stop "${loaded[0]}" >/dev/null 2>&1 && info "Unloaded ${loaded[0]}"
   fi
+}
+
+# A command without a model argument found only the OCR: name it, do not act.
+warn_only_ocr_running() {
+  warn "Only the OCR model is running. Name it explicitly: spark ${1} $(list_managed_containers | awk -F '\t' 'NR == 1 { print $7 }')"
 }
 
 cmd_stop() {
@@ -5757,14 +5815,24 @@ cmd_stop() {
     [[ -n "$name" ]] || die_no_running_instance "$target"
     stop_one_container "$name"
   else
-    # No argument: only safe when exactly one model is running.
-    if [[ ${#names[@]} -gt 1 ]]; then
+    # No argument: only safe when exactly one model is running. The OCR runs on
+    # every server, so it neither counts nor is ever stopped by omission.
+    local n
+    local -a candidates=()
+    for n in "${names[@]}"; do
+      [[ "$(model_api_kind "$n")" == ocr ]] || candidates+=("$n")
+    done
+    if [[ ${#candidates[@]} -eq 0 ]]; then
+      warn_only_ocr_running stop
+      return 0
+    fi
+    if [[ ${#candidates[@]} -gt 1 ]]; then
       err "Multiple models running — specify which to stop"
-      printf "    %s\n" "$(IFS=', '; echo "${names[*]}")"
+      printf "    %s\n" "$(IFS=', '; echo "${candidates[*]}")"
       printf "    Stop one: ${BOLD}spark stop <instance|model>${NC}   ·   Stop all: ${BOLD}spark stop --all${NC}\n"
       exit 1
     fi
-    stop_one_container "${names[0]}"
+    stop_one_container "${candidates[0]}"
   fi
 
   # Refresh the gateway so its routing reflects the remaining models.
@@ -6042,6 +6110,7 @@ status_model_runtime_state() {
   return 1
 }
 
+# Ready to chat. The OCR runs on every server, so on its own it is not enough.
 status_operational() {
   local name model port rest ready=0
   docker_running || return 1
@@ -6057,7 +6126,7 @@ status_operational() {
   local need wt kv instance route
   while IFS=$'\t' read -r name model port need wt kv instance route; do
     [[ -n "$name" ]] && model_api_ready "$port" "$(model_api_kind "$name")" && gateway_model_routed vllm "${route:-$model}" && ready=1
-  done < <(list_managed_containers)
+  done < <(list_containers_except_ocr)
   [[ "$ready" == "1" ]]
 }
 
@@ -6290,7 +6359,8 @@ cmd_benchmark_help() {
   ${BOLD}Usage:${NC} spark benchmark [flags] [-- <GuideLLM args...>]
 
   Benchmarks a running Spark vLLM model with GuideLLM. One running model is
-  selected automatically; with several, Spark asks which one to test.
+  selected automatically; with several, Spark asks which one to test. The OCR
+  model is not a chat model: it is never selected and cannot be benchmarked.
 
   ${BOLD}Flags:${NC}
     --model <ref>         Select a running instance non-interactively: an
@@ -6322,15 +6392,27 @@ cmd_benchmark_help() {
 EOF
 }
 
+benchmark_refuse_ocr() {
+  die "'$1' is an OCR model; spark benchmark only measures chat models" \
+    "Run 'spark status' to see active instances."
+}
+
 benchmark_select_model() {
-  local requested="$1" name model port need wt kv instance route choice i
+  local requested="$1" name model port need wt kv instance route choice i api
   local -a models=() ports=() names=() instances=() matches=()
 
+  ! is_ocr_ref "$requested" || benchmark_refuse_ocr "$requested"
   while IFS=$'\t' read -r name model port need wt kv instance route; do
     [[ -n "$name" && -n "$model" ]] || continue
     is_safe_model_ref "$model" || continue
     is_port "$port" || continue
-    [[ "$(model_api_kind "$name")" != systemone ]] || continue
+    api=$(model_api_kind "$name")
+    [[ "$api" != systemone ]] || continue
+    if [[ "$api" == ocr ]]; then
+      [[ "$requested" != "$instance" && "$requested" != "$name" && "$requested" != "$model" ]] \
+        || benchmark_refuse_ocr "$requested"
+      continue
+    fi
     names+=("$name"); models+=("$model"); ports+=("$port"); instances+=("${instance:-$name}")
   done < <(list_managed_containers)
 
@@ -6743,7 +6825,7 @@ dashboard_next_steps_html() {
     dashboard_row_html warn "Start gateway" "spark gateway start"
     any=1
   fi
-  if [[ "$BACKEND" == "vllm" && "$(count_running_vllm_models)" -eq 0 ]]; then
+  if [[ "$BACKEND" == "vllm" ]] && ! non_ocr_model_running; then
     dashboard_row_html warn "Start model" "spark models recommend; spark run <model>"
     any=1
   elif [[ "$BACKEND" == "ollama" && "$(count_loaded_ollama_models)" -eq 0 ]]; then
@@ -6767,7 +6849,7 @@ dashboard_write_html() {
   gw_state="stopped"; gateway_api_ready && gw_state="ready" || { gateway_running_state && gw_state="not-ready" || true; }
   ws_state="missing"; workspace_configured && ws_state="configured"
   models_state="missing"
-  if [[ "$BACKEND" == "vllm" && "$(count_running_vllm_models)" -gt 0 ]]; then models_state="running"; fi
+  if [[ "$BACKEND" == "vllm" ]] && non_ocr_model_running; then models_state="running"; fi
   if [[ "$BACKEND" == "ollama" && "$(count_loaded_ollama_models)" -gt 0 ]]; then models_state="running"; fi
 
   {
@@ -6995,7 +7077,7 @@ stopped_container_for_ref() {
   printf '%s\n' "$cand"
 }
 
-# spark logs [<model>] [-f] — logs of a model, or the only one running.
+# spark logs [<model>] [-f] — logs of a model, or the only one running, the OCR aside.
 cmd_logs() {
   local follow=0 target=""
   while [[ $# -gt 0 ]]; do
@@ -7020,15 +7102,18 @@ cmd_logs() {
     [[ -n "$name" ]] || name=$(stopped_container_for_ref "$target")
     [[ -n "$name" ]] || die_no_running_instance "$target"
   else
-    # No model given: pick the only running managed container, or the legacy name.
+    # No model given: pick the only running managed container (the OCR never counts), or the legacy name.
     local names=()
-    while IFS=$'\t' read -r n _; do [[ -n "$n" ]] && names+=("$n"); done < <(list_managed_containers)
+    while IFS=$'\t' read -r n _; do [[ -n "$n" ]] && names+=("$n"); done < <(list_containers_except_ocr)
     if [[ ${#names[@]} -eq 1 ]]; then
       name="${names[0]}"
     elif [[ ${#names[@]} -gt 1 ]]; then
       err "Multiple models running — specify which"
       printf "    %s\n" "$(IFS=', '; echo "${names[*]}")"
       exit 1
+    elif [[ "$(count_running_vllm_models)" -gt 0 ]]; then
+      warn_only_ocr_running logs
+      return 0
     else
       name="$CONTAINER_NAME"
     fi
@@ -7218,6 +7303,17 @@ doctor_check_vllm_cgroup_limits() {
   fi
 }
 
+doctor_check_ocr() {
+  local state port
+  read -r state port <<<"$(ocr_state)"
+  case "$state" in
+    healthy)  doctor_pass "Runtime" "OCR model" "vllm/${OCR_INSTANCE} on port ${port}" ;;
+    starting) doctor_pass "Runtime" "OCR model" "vllm/${OCR_INSTANCE} still loading on port ${port}" ;;
+    unknown)  doctor_skip "Runtime" "OCR model" "Docker is not running" ;;
+    *)        doctor_fail "Runtime" "OCR model" "${state}; vllm/${OCR_INSTANCE} is not available" "spark repair" ;;
+  esac
+}
+
 doctor_checks_vllm() {
   local gpu_info hf_ver bad_cache_path ngc_image model_count=0
   if gpu_info=$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null) && [[ -n "$gpu_info" ]]; then
@@ -7281,6 +7377,7 @@ doctor_checks_vllm() {
   fi
 
   doctor_check_vllm_cgroup_limits
+  doctor_check_ocr
 }
 
 # Ollama health checks. Updates cmd_doctor's passed/total via dynamic scope.
@@ -7357,6 +7454,7 @@ cmd_doctor_help() {
 
   Read-only check for the model server: Docker, backend prerequisites, OS hardening,
   LiteLLM gateway, and global Tailscale Funnel exposure.
+  With vLLM it also checks the document OCR model (vllm/${OCR_INSTANCE}).
 
   ${BOLD}Flags:${NC}
     --verbose  Show every check and its evidence.
@@ -8199,6 +8297,73 @@ step_swap_ensure() {
   fi
 }
 
+# --- Document OCR: always installed on vLLM targets, next to the chat model ---
+
+# Print "<state> <port>" for the OCR on the active target: healthy, starting, unhealthy,
+# stopped, missing, or unknown when Docker does not answer. Uses only docker and curl,
+# because the target's spark may be old or absent.
+ocr_state() {
+  local state
+  state=$(ctx_run 'docker info >/dev/null 2>&1 || exit 1
+    name=$(docker ps -a --filter label=spark.managed=1 --filter label=spark.instance='"$OCR_INSTANCE"' \
+      --filter label=spark.api=ocr --format "{{.Names}}" | head -1)
+    [ -n "$name" ] || { echo missing; exit 0; }
+    set -- $(docker inspect -f "{{.State.Running}} {{.State.Status}} {{.RestartCount}} {{.State.StartedAt}} {{index .Config.Labels \"spark.port\"}}" "$name")
+    [ "$1" = true ] || { echo stopped; exit 0; }
+    curl -fsS --max-time 5 "http://127.0.0.1:$5/v1/models" >/dev/null 2>&1 && { echo "healthy $5"; exit 0; }
+    started=$(date -d "$4" +%s 2>/dev/null || date -ujf %Y-%m-%dT%H:%M:%S "${4%%.*}" +%s 2>/dev/null || echo 0)
+    # A crash loop always looks recently started; only the restart count gives it away.
+    if [ "$2" = running ] && [ "$3" = 0 ] && [ $(($(date +%s) - started)) -lt 600 ]; then
+      echo "starting $5"
+    else
+      echo "unhealthy $5"
+    fi' 2>/dev/null) || true
+  printf '%s\n' "${state:-unknown}"
+}
+
+# Download the pinned revision, then launch, with the target's own spark. A separate process
+# keeps its failures out of the caller, and without stdin nothing can prompt.
+ocr_install() {  # $1 = extra run flag
+  local bin='"$HOME/.local/bin/spark"'
+  if [[ "$SETUP_TARGET" != "remote" ]]; then
+    printf -v bin '%q' "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+  fi
+  ctx_run "${TGT_PATH} ${bin} pull ${OCR_BUNDLE} </dev/null && ${bin} run ${OCR_BUNDLE} --name ${OCR_INSTANCE}${1:+ $1} </dev/null"
+}
+
+# Install or start the OCR unless it is already up. Fails when it stays down, or when it is
+# down and check_only forbids changes. Shared by setup and repair.
+ocr_ensure() {
+  local check_only="$1" state port force=""
+  read -r state port <<<"$(ocr_state)"
+  case "$state" in
+    healthy)   info "OCR: ready as vllm/${OCR_INSTANCE} (port ${port})"; return 0 ;;
+    starting)  info "OCR: still loading (port ${port})"; return 0 ;;
+    unknown)   warn "OCR: Docker is not available"; return 1 ;;
+    unhealthy) force="--force" ;;
+  esac
+  if [[ "$check_only" == "1" ]]; then
+    warn "OCR: ${state}"
+    return 1
+  fi
+  printf "  OCR: %s; launching %s...\n" "$state" "$OCR_BUNDLE"
+  if ! ocr_install "$force"; then
+    warn "OCR: could not be installed or started; see the messages above, then run spark repair"
+    return 1
+  fi
+  info "OCR: ready as vllm/${OCR_INSTANCE}"
+}
+
+# Never a setup failure: setup --full must still reach the workspace without the OCR.
+step_ocr() {
+  local check_only="$2"
+  if [[ "$TGT_BACKEND" != "vllm" ]]; then
+    info "OCR: skipped, it needs vLLM"
+    return 0
+  fi
+  ocr_ensure "$check_only" || setup_skip "OCR model (vllm/${OCR_INSTANCE})"
+}
+
 # The one install set — identical software whether the target is local or remote.
 run_install_set() {
   local auto_yes="$1" check_only="$2"
@@ -8223,6 +8388,8 @@ run_install_set() {
     step_earlyoom "$auto_yes" "$check_only"
     step_control_plane_protect "$auto_yes" "$check_only"
   fi
+  # Last, so the machine is protected before a model loads.
+  step_ocr "$auto_yes" "$check_only"
 }
 
 # --- Client-side helpers (run on the controller in remote mode) ---
@@ -8585,12 +8752,37 @@ model_server_resolve_repair_model() {
   if [[ -f "$GATEWAY_CONFIG" ]]; then
     configured=$(jq -r '.main.model // ""' "$GATEWAY_CONFIG" 2>/dev/null || true)
   fi
+  ! is_ocr_ref "$configured" || configured=""
   [[ -n "$configured" ]] && { printf '%s\n' "$configured"; return 0; }
   while IFS=$'\t' read -r name model port rest; do
     [[ -n "$model" ]] || continue
     count=$((count + 1)); only="$model"
-  done < <(list_managed_containers)
-  [[ "$count" -eq 1 ]] && printf '%s\n' "$only"
+  done < <(list_containers_except_ocr)
+  [[ "$count" -ne 1 ]] || printf '%s\n' "$only"
+}
+
+# Check LiteLLM, or refresh or start it so it serves the current models.
+model_server_repair_gateway() {
+  local check_only="$1" auto_yes="$2" running=0
+  docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${GATEWAY_CONTAINER}$" && running=1
+  if [[ "$check_only" == "1" ]]; then
+    [[ "$running" == "1" ]] || { err "LiteLLM gateway is not running"; return 1; }
+    gateway_rendered_config_ready || { err "LiteLLM rendered configuration is stale"; return 1; }
+    return 0
+  fi
+  if [[ "$running" == "1" ]]; then
+    if ! gateway_rendered_config_ready; then
+      info "Refreshing LiteLLM routes"
+      gateway_restart || { err "Could not refresh LiteLLM gateway"; return 1; }
+    else
+      info "LiteLLM gateway: running"
+    fi
+  else
+    if [[ "$auto_yes" != "1" ]] && ! confirm "Start the LiteLLM gateway now?"; then
+      return 1
+    fi
+    gateway_start || { err "Could not start LiteLLM gateway"; return 1; }
+  fi
 }
 
 model_server_repair() {
@@ -8651,34 +8843,15 @@ model_server_repair() {
       err "LiteLLM main does not target ${provider}/${model}"
       return 1
     }
-    docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${GATEWAY_CONTAINER}$" || {
-      err "LiteLLM gateway is not running"
-      return 1
-    }
-    gateway_rendered_config_ready || {
-      err "LiteLLM rendered configuration is stale"
-      return 1
-    }
-    return 0
+    model_server_repair_gateway 1 "$auto_yes"
+    return $?
   fi
 
   gateway_set_main_model "$provider" "$model" || {
     err "Could not select LiteLLM main model"
     return 1
   }
-  if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${GATEWAY_CONTAINER}$"; then
-    if ! gateway_rendered_config_ready; then
-      info "Refreshing LiteLLM main route"
-      gateway_restart || { err "Could not refresh LiteLLM gateway"; return 1; }
-    else
-      info "LiteLLM gateway: running"
-    fi
-  else
-    if [[ "$auto_yes" != "1" ]] && ! confirm "Start the LiteLLM gateway now?"; then
-      return 1
-    fi
-    gateway_start || { err "Could not start LiteLLM gateway"; return 1; }
-  fi
+  model_server_repair_gateway 0 "$auto_yes"
 }
 
 cmd_repair_help() {
@@ -8688,12 +8861,13 @@ cmd_repair_help() {
 
   Repairs the model server created by spark setup: the selected model, LiteLLM,
   and the static main route. It never repairs the agent workspace.
+  With vLLM it also restores the document OCR model (vllm/${OCR_INSTANCE}), after the chat model.
 
 EOF
 }
 
 cmd_repair() {
-  local auto_yes=0 check_only=0 model="" require_tools=0 minimum_context="" disable_mtp=0
+  local auto_yes=0 check_only=0 model="" require_tools=0 minimum_context="" disable_mtp=0 restore_ocr=1 rc=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --yes) auto_yes=1; shift ;;
@@ -8706,10 +8880,33 @@ cmd_repair() {
       *) die "Unknown repair flag: $1" ;;
     esac
   done
+  ! is_ocr_ref "$model" || die "The OCR model cannot be the chat model" \
+    "Restore it with: spark repair (without --model)"
+  # The agent workspace repairs only its chat model (SPARK_REPAIR_SKIP_OCR=1).
+  [[ "$BACKEND" == "vllm" && "${SPARK_REPAIR_SKIP_OCR:-0}" != "1" ]] || restore_ocr=0
   model=$(model_server_resolve_repair_model "$model")
-  [[ -n "$model" ]] || die "No model selected for repair" "Use: spark repair --model ORG/MODEL"
+  [[ -n "$model" || "$restore_ocr" == "1" ]] || die "No model selected for repair" "Use: spark repair --model ORG/MODEL"
   printf "\n  ${BOLD}spark repair${NC} — model server\n\n"
-  model_server_repair "$check_only" "$auto_yes" "$model" "$require_tools" "$minimum_context" "$disable_mtp"
+  if [[ "$restore_ocr" == "0" ]]; then
+    model_server_repair "$check_only" "$auto_yes" "$model" "$require_tools" "$minimum_context" "$disable_mtp"
+    return $?
+  fi
+
+  # The chat model goes first: it has priority for memory.
+  if [[ -n "$model" ]]; then
+    # A failed launch exits. The subshell contains it, with errexit still on, so the OCR
+    # is restored either way.
+    set +e
+    (set -e; model_server_repair "$check_only" "$auto_yes" "$model" "$require_tools" "$minimum_context" "$disable_mtp")
+    rc=$?
+    set -e
+  else
+    warn "No chat model is selected. Select one with: spark repair --model ORG/MODEL"
+    model_server_ensure_gateway_config "$check_only" vllm &&
+      model_server_repair_gateway "$check_only" "$auto_yes" || rc=1
+  fi
+  ocr_ensure "$check_only" || [[ "$rc" -ne 0 ]] || rc=1
+  return "$rc"
 }
 
 cmd_setup_help() {
@@ -8718,6 +8915,8 @@ cmd_setup_help() {
   ${BOLD}Usage:${NC} spark setup [--check] [--yes] [--full] [--model MODEL] [--tailscale-mode services|ports] [--funnel-action reset|abort]
 
   Sets up this machine, or a remote machine over SSH, as a model server.
+  With vLLM it always installs the document OCR model, served through LiteLLM as vllm/${OCR_INSTANCE}.
+  If the OCR cannot start, setup skips it and continues.
   With --full, also sets up the private agent workspace.
 
   ${BOLD}Flags:${NC}
@@ -8789,6 +8988,8 @@ cmd_setup() {
   done
 
   [[ -z "$full_plugins" || "$full" == 1 ]] || die '--plugins requires --full'
+  ! is_ocr_ref "$full_model" || die "Hermes needs a chat model; ${full_model} is the OCR model" \
+    "spark setup installs the OCR by itself; choose a chat model with --model"
 
   SETUP_SKIPPED=()
   SETUP_FAILED=()
@@ -9317,9 +9518,26 @@ workspace_main_model() {
   printf '%s\n' "$legacy_model"
 }
 
+# The downloaded models Hermes may use: the spark list rows without the OCR model.
+workspace_collect_chat_models() {
+  local i
+  collect_downloaded_models
+  for i in "${!MODEL_LIST_MODELS[@]}"; do
+    is_ocr_ref "${MODEL_LIST_MODELS[$i]}" || continue
+    unset "MODEL_LIST_MODELS[$i]" "MODEL_LIST_SIZES[$i]" "MODEL_LIST_AGES[$i]" \
+      "MODEL_LIST_BYTES[$i]" "MODEL_LIST_STATUS[$i]"
+  done
+  # Close the gap: the picker numbers rows by index.
+  MODEL_LIST_MODELS=(${MODEL_LIST_MODELS[@]+"${MODEL_LIST_MODELS[@]}"})
+  MODEL_LIST_SIZES=(${MODEL_LIST_SIZES[@]+"${MODEL_LIST_SIZES[@]}"})
+  MODEL_LIST_AGES=(${MODEL_LIST_AGES[@]+"${MODEL_LIST_AGES[@]}"})
+  MODEL_LIST_BYTES=(${MODEL_LIST_BYTES[@]+"${MODEL_LIST_BYTES[@]}"})
+  MODEL_LIST_STATUS=(${MODEL_LIST_STATUS[@]+"${MODEL_LIST_STATUS[@]}"})
+}
+
 workspace_model_in_list() {
   local model="$1" i
-  collect_downloaded_models
+  workspace_collect_chat_models
   for i in "${!MODEL_LIST_MODELS[@]}"; do
     [[ "${MODEL_LIST_MODELS[$i]}" == "$model" && "${MODEL_LIST_STATUS[$i]:-complete}" == "complete" ]] && return 0
   done
@@ -9328,7 +9546,7 @@ workspace_model_in_list() {
 
 workspace_select_model() {
   local requested="$1" choice i state
-  collect_downloaded_models
+  workspace_collect_chat_models
   if [[ -n "$requested" ]]; then
     workspace_model_in_list "$requested" || die "Model not found or not fully downloaded in spark list: $requested"
     printf '%s\n' "$requested"
@@ -9420,7 +9638,7 @@ workspace_repair_model_server() {
   local args=(--model "$model" --tools --no-mtp)
   [[ "$check_only" == "1" ]] && args+=(--check)
   [[ "$auto_yes" == "1" ]] && args+=(--yes)
-  cmd_repair "${args[@]}"
+  SPARK_REPAIR_SKIP_OCR=1 cmd_repair "${args[@]}"
 }
 
 SPARK_WORKSPACE_RESTART_VLLM_DEFINITION=""
@@ -13922,6 +14140,8 @@ workspace_setup() {
       *) die "Unknown ws setup flag: $1" ;;
     esac
   done
+  ! is_ocr_ref "$requested_model" || die "Hermes needs a chat model; ${requested_model} is the OCR model" \
+    "Choose another --model. Clients reach the OCR through LiteLLM as vllm/${OCR_INSTANCE}."
   [[ -n "$vikunja_username" ]] && SPARK_WORKSPACE_VIKUNJA_USERNAME="$vikunja_username"
   [[ -n "$vikunja_email" ]] && SPARK_WORKSPACE_VIKUNJA_EMAIL="$vikunja_email"
   [[ -z "$vikunja_password" || -z "$vikunja_password_file" ]] || die "Use only one of --vikunja-password or --vikunja-password-file"
@@ -14053,7 +14273,7 @@ workspace_setup() {
     model="$existing_model"
     info "Hermes model: ${model} (configured)"
   elif [[ "$check_only" == "1" ]] && ! is_interactive; then
-    collect_downloaded_models
+    workspace_collect_chat_models
     if [[ ${#MODEL_LIST_MODELS[@]} -eq 0 ]]; then
       setup_fail "No downloaded models found for Hermes"
       model=""
@@ -17481,7 +17701,7 @@ dsh_render_patch() {
     ($info.data | map(select(.model_name | type == "string") | {key:.model_name,value:(.model_info // {})}) |
       from_entries) as $catalog |
     [$visible.data[] | select((.id | type) == "string" and (.id | contains("*") | not)) |
-      .id as $id | $catalog[$id] as $model |
+      .id as $id | $catalog[$id] as $model | select($model.spark_api != "ocr") |
       ($model.mode | protocol) as $api |
       ([$model.spark_context_window, $model.max_input_tokens] | map(positive) | first) as $context |
       (if $id == "main" or ($id | startswith("vllm/") or startswith("ollama_chat/"))
@@ -18314,6 +18534,11 @@ def vllm_instances(status):
     return [m for m in status.get("models") or [] if isinstance(m, dict) and m.get("engine") == "vllm"]
 
 
+def serves_vllm_metrics(model):
+    """System One has its own server; chat and OCR models are plain vLLM servers."""
+    return model.get("api") != "systemone"
+
+
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -18330,7 +18555,7 @@ def describe(model, fetch, timeout):
     item = {key: model.get(key) for key in STATUS_FIELDS}
     item["instance"] = instance_id(model)
     item["vllm"] = None
-    if model.get("api", "chat") != "chat":
+    if not serves_vllm_metrics(model):
         item["metrics_skipped"] = "api %s does not expose vLLM metrics" % model.get("api")
         return item
     try:
@@ -18447,7 +18672,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             payload["instance"] = instance
             return self._send(200, payload)
         model = next(m for m in vllm_instances(status) if name in (instance_id(m), m.get("container")))
-        if model.get("api", "chat") != "chat":
+        if not serves_vllm_metrics(model):
             return self._send(404, {"error": "api %s does not expose vLLM metrics" % model.get("api"), "instance": name})
         try:
             text = server.fetch(endpoint_port(model.get("endpoint")), server.timeout_seconds)
@@ -19483,6 +19708,8 @@ cmd_architecture() {
     build_launch reads run_backend_vllm locals and rebuilds docker args.
     a vLLM instance is identified by its spark.instance label, not its model;
     the default instance keeps spark-vllm-<slug> and route vllm/<model>.
+    the ocr instance (label spark.api=ocr) runs beside the chat model; commands
+    that default to the only model skip it, and it is never LiteLLM main.
     setup steps must use ctx_* helpers so local and remote stay equivalent.
     workspace repair delegates model and LiteLLM recovery to spark repair.
     workspace setup --check and doctor must stay read-only.
@@ -19523,7 +19750,8 @@ cmd_help() {
     alias            Save, inspect, and restore launch aliases
     calibrate <model> Measure launch configs and save the fastest one
     benchmark         Benchmark a running vLLM model with GuideLLM
-    stop [<instance>] Stop an instance or model (no arg: the only one; --all: every one)
+    stop [<instance>] Stop an instance or model (no arg: the only one besides
+                     the OCR; --all: every one, OCR included)
     pull <model|bundle> Download a model or the pinned target of a bundle
     list             List downloaded models
     rm <model> [...] Remove downloaded model(s)
@@ -19671,7 +19899,22 @@ gateway_save_config() {
   chmod 600 "$tmp" && mv "$tmp" "$GATEWAY_CONFIG"
 }
 
-gateway_set_main_model() { gateway_with_lock gateway_set_main_model_locked "$@"; }
+# True when a LiteLLM main reference names the OCR model or resolves to it.
+main_target_is_ocr() {
+  local provider="$1" ref="$2" name
+  [[ "$provider" == vllm ]] || return 1
+  ! is_ocr_ref "$ref" || return 0
+  name=$(main_ref_row "$ref" | cut -f1 || true)
+  [[ -n "$name" && "$(model_api_kind "$name")" == ocr ]]
+}
+
+gateway_set_main_model() {
+  if main_target_is_ocr "$1" "$2"; then
+    err "OCR models cannot be the chat main model"
+    return 1
+  fi
+  gateway_with_lock gateway_set_main_model_locked "$@"
+}
 gateway_set_main_model_locked() {
   local provider="$1" model="$2" config updated
   config=$(gateway_load_config)
@@ -19713,7 +19956,8 @@ gateway_generate_litellm_yaml() {
     local need wt kv instance route served main_container="" seen_routes=$'\n'
     # Instances of one model get distinct routes: vllm/<model> for the default
     # instance, vllm/<instance> otherwise. Main follows the stored route name.
-    if [[ "$main_provider" == "vllm" && -n "$main_model" ]]; then
+    # A stored main that names the OCR is stale: publish no main rather than it.
+    if [[ "$main_provider" == "vllm" && -n "$main_model" ]] && ! main_target_is_ocr vllm "$main_model"; then
       main_container=$(main_ref_row "$main_model" | cut -f1 || true)
     fi
     while IFS=$'\t' read -r name model port need wt kv instance route; do
@@ -20292,6 +20536,8 @@ gateway_vllm_model_info() {
          if length > 0 then {spark_reasoning_efforts:.} else {} end)
        else {} end)
     + (if ($detected | length) > 0 then $known * $detected else {} end)
+    # Clients can call the OCR route, but chat model pickers must skip it.
+    + (if .Labels["spark.api"] == "ocr" then {spark_api:"ocr"} else {} end)
     | with_entries(select(.value != null))
   ' 2>/dev/null | awk 'NF { print; found=1 } END { if (!found) print "{\"mode\":\"chat\"}" }'
 }

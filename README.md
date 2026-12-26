@@ -145,6 +145,7 @@ use and license.
 - It is never the chat model: `main`, Hermes, the DSH model list, `spark
   benchmark` and the default of `spark stop` and `spark logs` ignore it. Name it
   to act on it, for example `spark stop ocr`. `spark stop --all` includes it.
+  No other model can take the instance name `ocr`.
 - It reserves 10% of the host memory. On a host that needs that memory, stop it
   with `spark stop ocr`; the next `spark setup` or `spark repair` installs it
   again.

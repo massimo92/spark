@@ -3301,6 +3301,17 @@ test_ocr_without_its_bundle_is_not_a_chat_model() {
   rm -rf "$tmp"; [[ "$status" == 0 ]]
 }
 
+test_ocr_instance_name_is_reserved() {
+  local tmp fake_bin out rc=0 status=0
+  tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_ocr_fake_bin "$fake_bin"
+  make_model "$tmp/home" Qwen/Qwen3-30B "$KV_CONFIG"
+  out=$(HOME="$tmp/home" PATH="$fake_bin:$PATH" SPARK_TOTAL_MEM_GB=121 FAKE_DOCKER_ARGS_FILE="$tmp/launch" \
+    "$SPARK" run Qwen/Qwen3-30B --name ocr </dev/null 2>&1) || rc=$?
+  [[ "$rc" != 0 && "$out" == *"'ocr' is reserved for the OCR model"* && ! -s "$tmp/launch" ]] ||
+    { status=1; printf '%s\n' "$out" >&2; }
+  rm -rf "$tmp"; [[ "$status" == 0 ]]
+}
+
 test_ocr_reservation_counts_for_the_chat_model() {
   local tmp fake_bin out status=0
   tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_ocr_fake_bin "$fake_bin"
@@ -12025,6 +12036,7 @@ run_test "OCR is refused as main before anything changes" test_ocr_is_refused_as
 run_test "OCR left as main is never published nor stopped" test_ocr_stale_main_is_never_published_nor_stopped
 run_test "OCR alias captures and replays its bundle" test_ocr_alias_capture_replays_its_bundle
 run_test "OCR launched without its bundle is not a chat model" test_ocr_without_its_bundle_is_not_a_chat_model
+run_test "ocr is reserved as an instance name for the OCR model" test_ocr_instance_name_is_reserved
 run_test "OCR reservation counts when sizing the chat model" test_ocr_reservation_counts_for_the_chat_model
 run_test "port checks see foreign containers and listeners" test_port_in_use_sees_foreign_containers_and_listeners
 run_test "a port held outside Spark is never launched on" test_port_held_outside_spark_is_never_launched_on

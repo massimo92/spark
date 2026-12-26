@@ -1943,6 +1943,9 @@ run_backend_vllm() {
   instance="${RUN_INSTANCE_NAME:-}"
   [[ -n "$instance" ]] || instance=$(default_instance_name "$model")
   is_safe_instance_name "$instance" || die "Invalid instance name: ${instance}"
+  # Clients reach the OCR as vllm/ocr: a chat model there would answer them.
+  [[ "$instance" != "$OCR_INSTANCE" || "${BUNDLE_API_KIND:-chat}" == ocr ]] \
+    || die "Instance name '${OCR_INSTANCE}' is reserved for the OCR model" "Choose another --name."
   cname=$(container_name_for_instance "$model" "$instance")
   route=$(instance_route_name "$model" "$instance")
 
