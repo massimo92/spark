@@ -560,7 +560,7 @@ workspace_repair_model_server() {
   local args=(--model "$model" --tools --no-mtp)
   [[ "$check_only" == "1" ]] && args+=(--check)
   [[ "$auto_yes" == "1" ]] && args+=(--yes)
-  cmd_repair "${args[@]}"
+  SPARK_REPAIR_SKIP_OCR=1 cmd_repair "${args[@]}"
 }
 
 SPARK_WORKSPACE_RESTART_VLLM_DEFINITION=""

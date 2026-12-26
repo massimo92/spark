@@ -96,7 +96,7 @@ stopped_container_for_ref() {
   printf '%s\n' "$cand"
 }
 
-# spark logs [<model>] [-f] — logs of a model, or the only one running.
+# spark logs [<model>] [-f] — logs of a model, or the only chat model running.
 cmd_logs() {
   local follow=0 target=""
   while [[ $# -gt 0 ]]; do
@@ -121,9 +121,9 @@ cmd_logs() {
     [[ -n "$name" ]] || name=$(stopped_container_for_ref "$target")
     [[ -n "$name" ]] || die_no_running_instance "$target"
   else
-    # No model given: pick the only running managed container, or the legacy name.
+    # No model given: pick the only running managed container (the OCR never counts), or the legacy name.
     local names=()
-    while IFS=$'\t' read -r n _; do [[ -n "$n" ]] && names+=("$n"); done < <(list_managed_containers)
+    while IFS=$'\t' read -r n _; do [[ -n "$n" ]] && names+=("$n"); done < <(list_containers_except_ocr)
     if [[ ${#names[@]} -eq 1 ]]; then
       name="${names[0]}"
     elif [[ ${#names[@]} -gt 1 ]]; then
@@ -319,6 +319,17 @@ doctor_check_vllm_cgroup_limits() {
   fi
 }
 
+doctor_check_ocr() {
+  local state port
+  read -r state port <<<"$(ocr_state)"
+  case "$state" in
+    healthy)  doctor_pass "Runtime" "OCR model" "vllm/${OCR_INSTANCE} on port ${port}" ;;
+    starting) doctor_pass "Runtime" "OCR model" "vllm/${OCR_INSTANCE} still loading on port ${port}" ;;
+    unknown)  doctor_skip "Runtime" "OCR model" "Docker is not running" ;;
+    *)        doctor_fail "Runtime" "OCR model" "${state}; vllm/${OCR_INSTANCE} is not available" "spark repair" ;;
+  esac
+}
+
 doctor_checks_vllm() {
   local gpu_info hf_ver bad_cache_path ngc_image model_count=0
   if gpu_info=$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null) && [[ -n "$gpu_info" ]]; then
@@ -382,6 +393,7 @@ doctor_checks_vllm() {
   fi
 
   doctor_check_vllm_cgroup_limits
+  doctor_check_ocr
 }
 
 # Ollama health checks. Updates cmd_doctor's passed/total via dynamic scope.
@@ -458,6 +470,7 @@ cmd_doctor_help() {
 
   Read-only check for the model server: Docker, backend prerequisites, OS hardening,
   LiteLLM gateway, and global Tailscale Funnel exposure.
+  With vLLM it also checks the document OCR model (vllm/${OCR_INSTANCE}).
 
   ${BOLD}Flags:${NC}
     --verbose  Show every check and its evidence.
