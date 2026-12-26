@@ -1401,12 +1401,24 @@ reserved_budget_gb() {
     END { printf "%.1f", s+0 }'
 }
 
-# True if a port is already in use (by a managed container or a host listener).
+# Host TCP ports published by any running container, Spark-managed or not, one
+# "port" or "first-last" per line. Without the userland proxy Docker publishes
+# them through NAT only, so ss and lsof show no listener.
+docker_published_ports() {
+  docker ps --format '{{.Ports}}' 2>/dev/null | tr ',' '\n' \
+    | sed -nE 's/^.*:([0-9]+(-[0-9]+)?)->[0-9-]+\/tcp.*$/\1/p' || true
+}
+
+# True if a port is already in use: by a managed container, a port any other
+# container publishes, or a host listener. Every awk reads its whole input: an
+# early exit would kill the writer with SIGPIPE, and pipefail would then report
+# a busy port as free.
 port_in_use() {
   local port="$1"
   list_managed_containers | awk -F'\t' -v p="$port" '$3 == p {found=1} END {exit !found}' && return 0
+  docker_published_ports | awk -F- -v p="$port" '$1+0 <= p+0 && p+0 <= $NF+0 {found=1} END {exit !found}' && return 0
   if command -v ss >/dev/null 2>&1; then
-    ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}$" && return 0
+    ss -ltn 2>/dev/null | awk -v p="$port" '$4 ~ ("[:.]" p "$") {found=1} END {exit !found}' && return 0
   elif command -v lsof >/dev/null 2>&1; then
     lsof -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1 && return 0
   fi
@@ -1474,6 +1486,12 @@ count_running_vllm_models() {
   list_managed_containers 2>/dev/null | awk 'NF>0{n++} END{print n+0}'
 }
 
+# True when a vLLM model other than the OCR runs. Setup installs the OCR on
+# every server, so on its own it still leaves the user without a model to use.
+non_ocr_model_running() {
+  [[ -n "$(list_containers_except_ocr)" ]]
+}
+
 count_downloaded_hf_models() {
   local n=0
   [[ -d "${HF_CACHE_DIR}/hub" ]] && n=$(find "${HF_CACHE_DIR}/hub" -maxdepth 1 -name "models--*" -type d 2>/dev/null | wc -l | tr -d ' ')
@@ -1527,7 +1545,7 @@ print_next_steps() {
   elif ! gateway_running_state; then
     lines+=("Run spark gateway start to expose the OpenAI-compatible API."); any=1
   fi
-  if [[ "$BACKEND" == "vllm" && "$(count_running_vllm_models)" -eq 0 ]]; then
+  if [[ "$BACKEND" == "vllm" ]] && ! non_ocr_model_running; then
     lines+=("Run spark models recommend, then spark run <model>."); any=1
   elif [[ "$BACKEND" == "ollama" && "$(count_loaded_ollama_models)" -eq 0 ]]; then
     lines+=("Run spark models recommend, then spark run <model>."); any=1

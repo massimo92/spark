@@ -1,0 +1,27 @@
+{
+  "schema_version": 2,
+  "name": "paddleocr-vl",
+  "description": "PaddleOCR-VL 1.8 document OCR, small enough to run alongside a chat model on GB10.",
+  "api": {"type": "ocr"},
+  "defaults": {
+    "target_model": {
+      "id": "PaddlePaddle/PaddleOCR-VL-1.8",
+      "revision": "7ce6ff8e4aac449e61f6086641912161b09216ae"
+    },
+    "vllm_args": [
+      "vllm", "serve", "PaddlePaddle/PaddleOCR-VL-1.8",
+      "--revision", "7ce6ff8e4aac449e61f6086641912161b09216ae",
+      "--gpu-memory-utilization", "0.1",
+      "--kv-cache-memory-bytes", "3G",
+      "--max-model-len", "16384",
+      "--max-num-seqs", "8",
+      "--max-num-batched-tokens", "16384",
+      "--no-enable-prefix-caching",
+      "--mm-processor-cache-gb", "0"
+    ]
+  },
+  "runtime": {"env": {"HF_HUB_OFFLINE": "1"}},
+  "resources": {"weights_gb": 1.8, "runtime_overhead_gb": 4, "kv_estimator": "engine"},
+  "options": {},
+  "patches": []
+}

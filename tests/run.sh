@@ -177,7 +177,12 @@ ${stdin_payload}"
     ;;
   ps)
     # Managed-container listing (TSV rows via FAKE_MANAGED); plain name listing otherwise.
-    if [[ "$args" == *"label=spark.managed=1"* ]]; then
+    if [[ "$args" == *"label=spark.api=ocr"* ]]; then
+      if [[ -n "${FAKE_OCR_STATE:-}" ]]; then printf 'spark-vllm-ocr\n'
+      elif [[ -f "$HOME/.config/spark/test-launched-models.tsv" ]]; then
+        awk -F '\t' '$7=="ocr"{print $1}' "$HOME/.config/spark/test-launched-models.tsv"
+      fi
+    elif [[ "$args" == *"label=spark.managed=1"* ]]; then
       { [[ ! -f "$HOME/.config/spark/test-launched-models.tsv" ]] || cat "$HOME/.config/spark/test-launched-models.tsv";
         [[ -z "${FAKE_MANAGED:-}" ]] || printf '%b' "$FAKE_MANAGED";
       } | awk -F '\t' '!seen[$1]++'
@@ -272,6 +277,18 @@ ${stdin_payload}"
       exit 0
     fi
     [[ "$args" != *io.spark.auth-mode* ]] || { printf 'virtual-keys\n'; exit 0; }
+    # FAKE_OCR_STATE: healthy, starting, unhealthy, crashing, or stopped; unset means not installed.
+    if [[ "${*: -1}" == spark-vllm-ocr && "$args" == *State.Running*spark.port* ]]; then
+      running=true restarts=0 started=$(date -u +%Y-%m-%dT%H:%M:%S.0Z)
+      case "${FAKE_OCR_STATE:-healthy}" in
+        stopped) running=false ;;
+        crashing) restarts=3 ;;
+        unhealthy) started=2020-01-01T00:00:00.0Z ;;
+      esac
+      printf '%s running %s %s 8801\n' "$running" "$restarts" "$started"
+      exit 0
+    fi
+    if [[ "${*: -1}" == spark-vllm-ocr && "$args" == *spark.api* ]]; then printf 'ocr\n'; exit 0; fi
     if [[ -n "${FAKE_DOCKER_INSPECT_ALL_JSON:-}" && "$args" != *"{{"* ]]; then
       printf '%s\n' "$FAKE_DOCKER_INSPECT_ALL_JSON"
       exit 0
@@ -573,6 +590,7 @@ case "$args" in
   *:8642/health*) echo "${FAKE_HERMES_HEALTH:-{\"status\":\"ok\"}}"; exit "${FAKE_HERMES_LOCAL_API_EXIT:-0}" ;;
   *:8642/v1/models*) echo "${FAKE_HERMES_MODELS:-{\"data\":[{\"id\":\"hermes-agent\"}]}"; exit "${FAKE_HERMES_LOCAL_API_EXIT:-0}" ;;
   *:18789/*) exit "${FAKE_HERMES_DASHBOARD_EXIT:-0}" ;;
+  *:8801/v1/models*) [[ "${FAKE_OCR_STATE:-healthy}" == healthy ]] && exit 0; exit 7 ;;
   */v1/chat/completions*)
     [[ "${FAKE_LITELLM_SMOKE_EXIT:-0}" == 0 ]] || exit "${FAKE_LITELLM_SMOKE_EXIT:-1}"
     if [[ -n "${FAKE_LITELLM_SMOKE_JSON:-}" ]]; then printf '%s\n' "$FAKE_LITELLM_SMOKE_JSON";
@@ -1136,6 +1154,7 @@ EOF
   # ssh mock for spark setup remote tests. Opening the ControlMaster (-fN) and closing it
   # (-O exit) succeed; otherwise the last arg is the remote command and we answer probes.
   # FAKE_SSH_NVIDIA=1 makes the fake remote look like an NVIDIA/vLLM box.
+  # FAKE_SSH_HOME runs the remote command for real, with that directory as the remote HOME.
   cat > "${dir}/ssh" <<'EOF'
 #!/usr/bin/env bash
 for a in "$@"; do
@@ -1146,6 +1165,7 @@ if [[ "$cmd" == "bash -s" ]]; then
   cmd=$(cat)
   [[ -n "${FAKE_SSH_SCRIPT_FILE:-}" ]] && printf '%s\n' "$cmd" >> "$FAKE_SSH_SCRIPT_FILE"
 fi
+if [[ -n "${FAKE_SSH_HOME:-}" ]]; then HOME="$FAKE_SSH_HOME" exec bash -c "$cmd"; fi
 case "$cmd" in
   *"uname -s"*)            echo Linux ;;
   *"uname -m"*)            echo aarch64 ;;
@@ -3121,6 +3141,349 @@ test_systemone_bundle_cannot_replace_chat_main() {
   rm -rf "$tmp"; [[ "$status" != 0 ]]
 }
 
+# --- The OCR model runs beside the chat model ---
+
+OCR_REVISION=7ce6ff8e4aac449e61f6086641912161b09216ae
+CHAT_ROW='spark-vllm-chat\torg/Chat\t8000\t40\t30\t10\tchat\n'
+OCR_ROW='spark-vllm-ocr\tPaddlePaddle/PaddleOCR-VL-1.8\t8001\t12.1\t1.8\t3\tocr\n'
+
+# make_fake_bin, plus the API label of the OCR container.
+make_ocr_fake_bin() {
+  make_fake_bin "$1"
+  mv "$1/docker" "$1/docker-base"
+  cat > "$1/docker" <<'SH'
+#!/usr/bin/env bash
+if [[ "${1:-}" == inspect && "$*" == *'"spark.api"'* ]]; then
+  [[ "${*: -1}" != spark-vllm-ocr ]] || printf 'ocr\n'
+  exit 0
+fi
+exec "${0%/*}/docker-base" "$@"
+SH
+  chmod +x "$1/docker"
+}
+
+ocr_gateway_config() {
+  jq -n --arg main "$2" '{enabled:true, port:4000, main:{provider:"vllm", model:$main},
+    providers:{vllm:{enabled:true, port:8000}}}' > "$1/.config/spark/gateway.json"
+}
+
+# The api_base LiteLLM publishes for a model name.
+yaml_api_base() {
+  awk -v want="\"$2\"" '
+    /model_name:/ { found=index($0, "model_name: " want) }
+    found && /api_base:/ { gsub(/"/, "", $2); print $2; exit }' "$1"
+}
+
+test_ocr_bundle_launches_pinned_and_restarts_with_docker() {
+  local tmp fake_bin out launch status=0
+  tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_ocr_fake_bin "$fake_bin"
+  make_model "$tmp/home" PaddlePaddle/PaddleOCR-VL-1.8 "$KV_CONFIG" "$OCR_REVISION"
+  ocr_gateway_config "$tmp/home" org/Chat
+  HOME="$tmp/home" "$SPARK" bundle validate "$ROOT_DIR/bundles/vllm/paddleocr-vl" >/dev/null 2>&1 || status=1
+  # A foreign container publishes 8000 and a foreign process listens on 8001.
+  out=$(HOME="$tmp/home" PATH="$fake_bin:$PATH" SPARK_TOTAL_MEM_GB=121 FAKE_NAMES='spark-litellm\n' \
+    FAKE_DOCKER_PORTS='0.0.0.0:8000->8000/tcp, [::]:8000->8000/tcp\n' \
+    FAKE_SS_LISTEN='LISTEN 0 4096 0.0.0.0:8001 0.0.0.0:*\n' FAKE_DOCKER_ENTRYPOINT_JSON='[]' FAKE_DOCKER_ARGS_FILE="$tmp/runs" \
+    "$SPARK" run paddleocr-vl --name ocr </dev/null 2>&1) || status=1
+  launch=$(grep -- '--name spark-vllm-ocr ' "$tmp/runs") || status=1
+  [[ "$launch" == *'--restart unless-stopped'* && "$launch" == *'spark.api=ocr'* &&
+    "$launch" == *'spark.instance=ocr '* && "$launch" == *'HF_HUB_OFFLINE=1'* &&
+    "$launch" == *"vllm serve PaddlePaddle/PaddleOCR-VL-1.8 --revision $OCR_REVISION"* &&
+    "$launch" == *'--kv-cache-memory-bytes 3G'* && "$launch" == *'--port 8002'* &&
+    "$launch" == *'spark.port=8002'* ]] || status=1
+  [[ "$launch" != *'--trust-remote-code'* ]] || status=1
+  [[ "$(yaml_api_base "$tmp/home/.config/spark/litellm_config.yaml" vllm/ocr)" == http://localhost:8002/v1 ]] || status=1
+  [[ "$status" == 0 ]] || printf '%s\n%s\n' "$out" "$launch" >&2
+  rm -rf "$tmp"; [[ "$status" == 0 ]]
+}
+
+test_ocr_relaunch_on_another_port_moves_only_its_route() {
+  local tmp fake_bin out yaml port status=0
+  tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_ocr_fake_bin "$fake_bin"
+  make_model "$tmp/home" PaddlePaddle/PaddleOCR-VL-1.8 "$KV_CONFIG" "$OCR_REVISION"
+  ocr_gateway_config "$tmp/home" org/Chat
+  yaml="$tmp/home/.config/spark/litellm_config.yaml"
+  for port in 8001 8005; do
+    out=$(HOME="$tmp/home" PATH="$fake_bin:$PATH" SPARK_TOTAL_MEM_GB=121 FAKE_NAMES='spark-litellm\n' \
+      FAKE_MANAGED="$CHAT_ROW" "$SPARK" run paddleocr-vl --name ocr --force --port "$port" </dev/null 2>&1) || status=1
+    [[ "$(yaml_api_base "$yaml" vllm/ocr)" == "http://localhost:${port}/v1" &&
+      "$(yaml_api_base "$yaml" main)" == http://localhost:8000/v1 &&
+      "$(yaml_api_base "$yaml" vllm/org/Chat)" == http://localhost:8000/v1 ]] || status=1
+  done
+  jq -e '.main.model=="org/Chat"' "$tmp/home/.config/spark/gateway.json" >/dev/null || status=1
+  [[ "$status" == 0 ]] || { printf '%s\n' "$out" >&2; cat "$yaml" >&2; }
+  rm -rf "$tmp"; [[ "$status" == 0 ]]
+}
+
+test_ocr_is_refused_as_main_before_any_change() {
+  local tmp fake_bin out rc target status=0
+  tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_ocr_fake_bin "$fake_bin"
+  make_model "$tmp/home" PaddlePaddle/PaddleOCR-VL-1.8 "$KV_CONFIG" "$OCR_REVISION"
+  ocr_gateway_config "$tmp/home" org/Chat
+  printf '%s\n' '{"scan":{"kind":"bundle","backend":"vllm","model":"PaddlePaddle/PaddleOCR-VL-1.8","bundle":"paddleocr-vl","run_args":[],"options":{}}}' \
+    > "$tmp/home/.config/spark/aliases.json"
+  for target in 'paddleocr-vl' 'paddleocr-vl --name ocr' 'PaddlePaddle/PaddleOCR-VL-1.8' \
+      'PaddlePaddle/PaddleOCR-VL-1.8 --name scan' 'org/Other --name ocr' scan; do
+    rc=0
+    # shellcheck disable=SC2086 # Each target is a reference plus optional flags.
+    out=$(HOME="$tmp/home" PATH="$fake_bin:$PATH" SPARK_TOTAL_MEM_GB=121 FAKE_MANAGED="$CHAT_ROW$OCR_ROW" \
+      FAKE_DOCKER_BUILD_FILE="$tmp/changes" FAKE_DOCKER_STOP_FILE="$tmp/changes" FAKE_DOCKER_ARGS_FILE="$tmp/changes" \
+      "$SPARK" run $target --main </dev/null 2>&1) || rc=$?
+    [[ "$rc" != 0 && "$out" == *'OCR models cannot be the chat main model'* && ! -s "$tmp/changes" ]] ||
+      { status=1; printf '%s: %s\n' "$target" "$out" >&2; }
+  done
+  # The single writer of main refuses it too, by instance, model id or container label.
+  for target in ocr PaddlePaddle/PaddleOCR-VL-1.8 spark-ocr-model; do
+    HOME="$tmp/home" PATH="$fake_bin:$PATH" \
+      FAKE_MANAGED="$CHAT_ROW"'spark-vllm-ocr\tspark-ocr-model\t8001\t12.1\t1.8\t3\tpapers\n' \
+      bash -c 'source "$1"; gateway_set_main_model vllm "$2"' _ "$SPARK" "$target" >/dev/null 2>&1 && status=1
+  done
+  jq -e '.main.model=="org/Chat"' "$tmp/home/.config/spark/gateway.json" >/dev/null || status=1
+  rm -rf "$tmp"; [[ "$status" == 0 ]]
+}
+
+test_ocr_stale_main_is_never_published_nor_stopped() {
+  local tmp fake_bin out stale yaml status=0
+  tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_ocr_fake_bin "$fake_bin"
+  yaml="$tmp/home/.config/spark/litellm_config.yaml"
+  for stale in ocr PaddlePaddle/PaddleOCR-VL-1.8; do
+    ocr_gateway_config "$tmp/home" "$stale"
+    HOME="$tmp/home" PATH="$fake_bin:$PATH" FAKE_MANAGED="$OCR_ROW$CHAT_ROW" "$SPARK" gateway start >/dev/null 2>&1 || true
+    grep -q 'model_name: "vllm/ocr"' "$yaml" && ! grep -q 'model_name: "main"' "$yaml" || status=1
+    # Choosing a chat model overwrites the stale main and leaves the OCR running.
+    out=$(HOME="$tmp/home" PATH="$fake_bin:$PATH" SPARK_TOTAL_MEM_GB=121 FAKE_NAMES='spark-litellm\n' \
+      FAKE_DOCKER_IMAGE='nvcr.io/nvidia/vllm:26.04-py3' FAKE_MANAGED="$OCR_ROW" FAKE_DOCKER_STOP_FILE="$tmp/stops" \
+      "$SPARK" run Qwen/Qwen3-30B --main </dev/null 2>&1) && status=1
+    [[ "$out" == *'not found in HF cache'* ]] || status=1
+    make_model "$tmp/home" Qwen/Qwen3-30B "$KV_CONFIG"
+    out=$(HOME="$tmp/home" PATH="$fake_bin:$PATH" SPARK_TOTAL_MEM_GB=121 FAKE_NAMES='spark-litellm\n' \
+      FAKE_DOCKER_IMAGE='nvcr.io/nvidia/vllm:26.04-py3' FAKE_MANAGED="$OCR_ROW" FAKE_DOCKER_STOP_FILE="$tmp/stops" \
+      "$SPARK" run Qwen/Qwen3-30B --main </dev/null 2>&1) || status=1
+    [[ "$(yaml_api_base "$yaml" main)" == http://localhost:8000/v1 ]] || status=1
+    ! grep -q 'spark-vllm-ocr' "$tmp/stops" || status=1
+    rm -rf "$tmp/home/.config/spark/test-launched-models.tsv" "$tmp/home/.cache"
+  done
+  [[ "$status" == 0 ]] || { printf '%s\n' "$out" >&2; cat "$yaml" >&2; }
+  rm -rf "$tmp"; [[ "$status" == 0 ]]
+}
+
+test_ocr_alias_capture_replays_its_bundle() {
+  local tmp fake_bin inspect definition out status=0
+  tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_ocr_fake_bin "$fake_bin"
+  make_model "$tmp/home" PaddlePaddle/PaddleOCR-VL-1.8 "$KV_CONFIG" "$OCR_REVISION"
+  # The bundle image has no entrypoint: Docker runs the vllm command itself.
+  inspect=$(jq -c --arg model PaddlePaddle/PaddleOCR-VL-1.8 '
+    (.defaults.vllm_args + ["--port","8001"]) as $cmd |
+    [{State:{Running:true},Path:$cmd[0],Args:$cmd[1:],Image:("sha256:"+("a"*64)),
+      Config:{Entrypoint:null,Cmd:$cmd,Labels:{"spark.api":"ocr","spark.model":$model,
+        "spark.model.load_path":$model,"spark.bundle.name":"paddleocr-vl"}}}]' \
+    "$ROOT_DIR/bundles/vllm/paddleocr-vl/bundle.json")
+  definition=$(HOME="$tmp/home" PATH="$fake_bin:$PATH" FAKE_CONTAINER_INSPECT_JSON="$inspect" \
+    bash -c 'source "$1"; alias_capture_definition spark-vllm-ocr PaddlePaddle/PaddleOCR-VL-1.8' _ "$SPARK") || status=1
+  jq -e '.kind=="bundle" and .bundle=="paddleocr-vl"' <<<"$definition" >/dev/null || status=1
+  jq -n --argjson d "$definition" '{scan:$d}' > "$tmp/home/.config/spark/aliases.json"
+  out=$(HOME="$tmp/home" PATH="$fake_bin:$PATH" SPARK_TOTAL_MEM_GB=121 FAKE_DOCKER_ENTRYPOINT_JSON='[]' \
+    FAKE_MANAGED="$CHAT_ROW$OCR_ROW" "$SPARK" run scan --dry-run </dev/null 2>&1) || status=1
+  [[ "$out" == *'--name spark-vllm-scan '* && "$out" == *'spark.api=ocr'* && "$out" == *'HF_HUB_OFFLINE=1'* &&
+    "$out" == *'--kv-cache-memory-bytes 3G'* && "$out" == *"--revision $OCR_REVISION"* &&
+    "$out" == *'--port 8002'* && "$out" != *'--trust-remote-code'* ]] || status=1
+  [[ "$status" == 0 ]] || printf '%s\n%s\n' "$definition" "$out" >&2
+  rm -rf "$tmp"; [[ "$status" == 0 ]]
+}
+
+test_ocr_without_its_bundle_is_not_a_chat_model() {
+  local tmp fake_bin out status=0
+  tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_ocr_fake_bin "$fake_bin"
+  make_model "$tmp/home" PaddlePaddle/PaddleOCR-VL-1.8 "$KV_CONFIG"
+  out=$(HOME="$tmp/home" PATH="$fake_bin:$PATH" SPARK_TOTAL_MEM_GB=121 FAKE_DOCKER_IMAGE='nvcr.io/nvidia/vllm:26.04-py3' \
+    "$SPARK" run PaddlePaddle/PaddleOCR-VL-1.8 --dry-run </dev/null 2>&1) || status=1
+  [[ "$out" == *'spark.api=ocr'* ]] || status=1
+  rm -rf "$tmp"; [[ "$status" == 0 ]]
+}
+
+test_ocr_instance_name_is_reserved() {
+  local tmp fake_bin out rc=0 status=0
+  tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_ocr_fake_bin "$fake_bin"
+  make_model "$tmp/home" Qwen/Qwen3-30B "$KV_CONFIG"
+  out=$(HOME="$tmp/home" PATH="$fake_bin:$PATH" SPARK_TOTAL_MEM_GB=121 FAKE_DOCKER_ARGS_FILE="$tmp/launch" \
+    "$SPARK" run Qwen/Qwen3-30B --name ocr </dev/null 2>&1) || rc=$?
+  [[ "$rc" != 0 && "$out" == *"'ocr' is reserved for the OCR model"* && ! -s "$tmp/launch" ]] ||
+    { status=1; printf '%s\n' "$out" >&2; }
+  rm -rf "$tmp"; [[ "$status" == 0 ]]
+}
+
+test_ocr_reservation_counts_for_the_chat_model() {
+  local tmp fake_bin out status=0
+  tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_ocr_fake_bin "$fake_bin"
+  make_model "$tmp/home" Qwen/Qwen3-30B "$KV_CONFIG"
+  # 41 GB needed, 38 GB budget: fits only with a smaller context beside the OCR.
+  out=$(HOME="$tmp/home" PATH="$fake_bin:$PATH" SPARK_TOTAL_MEM_GB=45 FAKE_DOCKER_IMAGE='nvcr.io/nvidia/vllm:26.04-py3' \
+    FAKE_MANAGED="$OCR_ROW" "$SPARK" run Qwen/Qwen3-30B --dry-run </dev/null 2>&1) || status=1
+  [[ "$out" == *'Using max context that fits now'* && "$out" == *'12.1 reserved by models'* && "$out" == *'--port 8000'* ]] || status=1
+  [[ "$status" == 0 ]] || printf '%s\n' "$out" >&2
+  rm -rf "$tmp"; [[ "$status" == 0 ]]
+}
+
+test_port_in_use_sees_foreign_containers_and_listeners() {
+  local tmp fake_bin out status=0
+  tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_fake_bin "$fake_bin"
+  busy_ports() {
+    HOME="$tmp/home" PATH="$fake_bin:$PATH" bash -c 'source "$1"; shift
+      for port in "$@"; do ! port_in_use "$port" || printf "%s " "$port"; done' _ "$SPARK" "$@"
+  }
+  export FAKE_SS_LISTEN='LISTEN 0 4096 [::]:7000 [::]:*\nLISTEN 0 4096 *:7001 *:*\n'
+  export FAKE_DOCKER_PORTS='0.0.0.0:8001-8003->9001-9003/tcp, [::]:8001-8003->9001-9003/tcp\n:::8010->8000/tcp\n127.0.0.1:8020->80/tcp, 443/tcp\n0.0.0.0:8030->53/udp\n6379/tcp\n\n'
+  out=$(busy_ports 700 7000 7001 7002 8000 8001 8002 8003 8004 8010 8020 8030 80 443 6379 9001 10) || status=1
+  [[ "$out" == '7000 7001 8001 8002 8003 8010 8020 ' ]] || status=1
+  # A long listing with the match first: an early exit would hide the busy port.
+  cat > "$fake_bin/ss" <<'SH'
+#!/usr/bin/env bash
+awk 'BEGIN { for (i = 0; i < 60000; i++) print "LISTEN 0 4096 0.0.0.0:" (i ? 20000 + i : 8001) " 0.0.0.0:*" }'
+SH
+  [[ "$(FAKE_DOCKER_PORTS='' busy_ports 8001 8002)" == '8001 ' ]] || status=1
+  unset -f busy_ports; unset FAKE_SS_LISTEN FAKE_DOCKER_PORTS
+  [[ "$status" == 0 ]] || printf '%s\n' "$out" >&2
+  rm -rf "$tmp"; [[ "$status" == 0 ]]
+}
+
+test_port_held_outside_spark_is_never_launched_on() {
+  local tmp fake_bin out rc=0 status=0
+  tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_fake_bin "$fake_bin"
+  make_model "$tmp/home" "$INSTANCE_MODEL" "$KV_CONFIG"
+  jq -n --arg model "$INSTANCE_MODEL" '{pinned: {kind:"captured-vllm", backend:"vllm", model:$model,
+    image:"eugr/spark-vllm:latest", image_id:("sha256:" + ("a" * 64)), vllm_entrypoint:true, env:{},
+    vllm_args:["vllm","serve",$model,"--gpu-memory-utilization","0.2","--max-model-len","4096","--port","8001"]}}' \
+    > "$tmp/home/.config/spark/aliases.json"
+  port_run() {
+    HOME="$tmp/home" PATH="$fake_bin:$PATH" SPARK_TOTAL_MEM_GB=121 FAKE_DOCKER_IMAGE='nvcr.io/nvidia/vllm:26.04-py3' \
+      FAKE_SS_LISTEN='LISTEN 0 4096 0.0.0.0:8001 0.0.0.0:*\n' FAKE_DOCKER_ARGS_FILE="$tmp/runs" \
+      "$SPARK" run "$@" </dev/null 2>&1
+  }
+  # An explicit port is a demand: refuse it, or only warn in a dry run.
+  out=$(port_run "$INSTANCE_MODEL" --port 8001 --no-wait) || rc=$?
+  [[ "$rc" != 0 && "$out" == *'Port 8001 is already used by a process or container outside Spark'* && ! -s "$tmp/runs" ]] || status=1
+  out=$(port_run "$INSTANCE_MODEL" --port 8001 --dry-run) || status=1
+  [[ "$out" == *'Port 8001 is currently used'* && "$out" == *'--port 8001'* ]] || status=1
+  # A stored port is a preference: move to the next free one.
+  out=$(port_run pinned --no-wait) || status=1
+  [[ "$out" == *'Port 8001 is used by a process or container outside Spark; using port 8002'* ]] || status=1
+  grep -q -- '--port 8002' "$tmp/runs" || status=1
+  # So is the port of a main model restored by a rollback, captured or from a bundle.
+  rm -f "$tmp/home/.config/spark/test-launched-models.tsv"
+  out=$(HOME="$tmp/home" PATH="$fake_bin:$PATH" SPARK_TOTAL_MEM_GB=121 FAKE_SS_LISTEN='LISTEN 0 4096 0.0.0.0:8001 0.0.0.0:*\n' \
+    FAKE_DOCKER_ARGS_FILE="$tmp/rollback" bash -c 'source "$1"; gateway_save_config() { :; }
+      rollback_main_vllm "$(alias_definition pinned)" "$2" "{}" 0
+      vllm_passthrough_args=(--flag-of-the-failed-model)
+      rollback_main_vllm "$(alias_definition pinned)" "$2" "{}" 0
+      cmd_run() { printf "bundle port soft=%s\n" "$RUN_ALIAS_PORT_SOFT"; }
+      rollback_main_vllm "{\"kind\":\"bundle\",\"bundle\":\"paddleocr-vl\",\"run_args\":[]}" "$2" "{}" 0
+    ' _ "$SPARK" "$INSTANCE_MODEL" </dev/null 2>&1) || status=1
+  [[ "$out" == *'using port 8002'* && "$out" == *'bundle port soft=1'* ]] || status=1
+  [[ "$(grep -c '^run .*--port 800[23] ' "$tmp/rollback")" == 2 ]] && ! grep -q 'flag-of-the-failed-model' "$tmp/rollback" || status=1
+  # The listener on 8001 is now the instance being replaced: keep its port.
+  rm -f "$tmp/home/.config/spark/test-launched-models.tsv"; : > "$tmp/runs"
+  out=$(FAKE_MANAGED='spark-vllm-pinned\tQwen/Qwen3.5-9B\t8001\t10\t5\t5\tpinned\n' port_run pinned --force --port 8001 --no-wait) || status=1
+  grep -q -- '--port 8001' "$tmp/runs" || status=1
+  unset -f port_run
+  [[ "$status" == 0 ]] || { printf '%s\n' "$out" >&2; cat "$tmp/runs" >&2; }
+  rm -rf "$tmp"; [[ "$status" == 0 ]]
+}
+
+test_stop_and_logs_without_argument_skip_the_ocr() {
+  local tmp fake_bin out command status=0
+  tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_ocr_fake_bin "$fake_bin"
+  default_run() {
+    local managed="$1"; shift
+    : > "$tmp/calls"
+    HOME="$tmp/home" PATH="$fake_bin:$PATH" FAKE_MANAGED="$managed" \
+      FAKE_NAMES='spark-vllm-chat\nspark-vllm-ocr\nspark-vllm-b\n' \
+      FAKE_DOCKER_STOP_FILE="$tmp/calls" FAKE_DOCKER_LOGS=log-line FAKE_DOCKER_LOGS_FILE="$tmp/calls" "$SPARK" "$@" 2>&1
+  }
+  out=$(default_run "$OCR_ROW$CHAT_ROW" stop) || status=1
+  grep -q '^stop spark-vllm-chat$' "$tmp/calls" && ! grep -q 'spark-vllm-ocr' "$tmp/calls" || status=1
+  out=$(default_run "$OCR_ROW$CHAT_ROW" logs) || status=1
+  grep -q '^logs spark-vllm-chat$' "$tmp/calls" || status=1
+  # Only the OCR: explain, act on nothing, succeed.
+  for command in stop logs; do
+    out=$(default_run "$OCR_ROW" "$command") || status=1
+    [[ "$out" == *"Only the OCR model is running. Name it explicitly: spark ${command} ocr"* && ! -s "$tmp/calls" ]] || status=1
+  done
+  # Several chat models stay ambiguous, and the OCR is not one of the choices.
+  for command in stop logs; do
+    out=$(default_run "$OCR_ROW$TWO_MODELS" "$command") && status=1
+    [[ "$out" == *'Multiple models running'* && "$out" != *'spark-vllm-ocr'* && ! -s "$tmp/calls" ]] || status=1
+  done
+  out=$(default_run "$OCR_ROW$CHAT_ROW" stop ocr) || status=1
+  grep -q '^stop spark-vllm-ocr$' "$tmp/calls" && ! grep -q 'spark-vllm-chat' "$tmp/calls" || status=1
+  for command in 'stop --all' down; do
+    # shellcheck disable=SC2086 # A command plus its flag.
+    out=$(default_run "$OCR_ROW$CHAT_ROW" $command) || status=1
+    grep -q '^stop spark-vllm-ocr$' "$tmp/calls" && grep -q '^stop spark-vllm-chat$' "$tmp/calls" || status=1
+  done
+  unset -f default_run
+  [[ "$status" == 0 ]] || { printf '%s\n' "$out" >&2; cat "$tmp/calls" >&2; }
+  rm -rf "$tmp"; [[ "$status" == 0 ]]
+}
+
+test_status_ocr_alone_is_listed_but_not_operational() {
+  local tmp fake_bin json out status=0
+  tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_ocr_fake_bin "$fake_bin"
+  ocr_gateway_config "$tmp/home" org/Chat
+  ocr_status() {
+    HOME="$tmp/home" PATH="$fake_bin:$PATH" SPARK_TOTAL_MEM_GB=121 FAKE_DOCKER_INFO_EXIT=0 \
+      FAKE_NAMES='spark-litellm\n' FAKE_LITELLM_MODELS='{"data":[{"id":"vllm/ocr"},{"id":"vllm/org/Chat"}]}' \
+      FAKE_MANAGED="$1" "$SPARK" status ${2+"$2"} 2>/dev/null
+  }
+  json=$(ocr_status "$OCR_ROW" --json) && status=1
+  jq -e '.ok==false and (.models | length==1) and (.models[0] | .api=="ocr" and .state=="ready" and .instance=="ocr" and
+    .gateway_model=="vllm/ocr" and .gateway_routed==true and .endpoint=="http://localhost:8001/v1")' <<<"$json" >/dev/null || status=1
+  json=$(ocr_status "$OCR_ROW$CHAT_ROW" --json) || status=1
+  jq -e '.ok==true and ([.models[].api] | sort)==["chat","ocr"]' <<<"$json" >/dev/null || status=1
+  out=$(ocr_status "$OCR_ROW") || true
+  [[ "$out" == *'model vllm/ocr · routed'* ]] || status=1
+  unset -f ocr_status
+  [[ "$status" == 0 ]] || printf '%s\n%s\n' "$json" "$out" >&2
+  rm -rf "$tmp"; [[ "$status" == 0 ]]
+}
+
+test_dashboard_ocr_alone_still_suggests_a_chat_model() {
+  local tmp fake_bin html out managed expected status=0
+  tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_ocr_fake_bin "$fake_bin"
+  ocr_gateway_config "$tmp/home" org/Chat
+  for managed in "$OCR_ROW" "$OCR_ROW$CHAT_ROW"; do
+    expected=0; [[ "$managed" != "$OCR_ROW" ]] || expected=1
+    HOME="$tmp/home" PATH="$fake_bin:$PATH" SPARK_TOTAL_MEM_GB=121 FAKE_NAMES='spark-litellm\n' \
+      FAKE_MANAGED="$managed" "$SPARK" dashboard --once >/dev/null 2>&1 || status=1
+    html=$(cat "$tmp/home/.config/spark/dashboard/index.html")
+    out=$(HOME="$tmp/home" PATH="$fake_bin:$PATH" SPARK_TOTAL_MEM_GB=121 FAKE_NAMES='spark-litellm\n' \
+      FAKE_MANAGED="$managed" "$SPARK" dashboard --terminal --no-clear 2>&1) || status=1
+    [[ "$html" == *'PaddlePaddle/PaddleOCR-VL-1.8'* ]] || status=1
+    [[ "$(grep -c 'Start model' <<<"$html")" == "$expected" ]] || status=1
+    [[ "$(grep -c 'Run spark models recommend' <<<"$out")" == "$expected" ]] || status=1
+  done
+  rm -rf "$tmp"; [[ "$status" == 0 ]]
+}
+
+test_benchmark_never_selects_the_ocr() {
+  local tmp fake_bin out ref status=0
+  tmp=$(mktemp -d); fake_bin="$tmp/bin"; make_ocr_fake_bin "$fake_bin"
+  ocr_benchmark() {
+    HOME="$tmp/home" PATH="$fake_bin:$PATH" FAKE_MANAGED="$1" "$SPARK" benchmark --dry-run ${2+--model "$2"} </dev/null 2>&1
+  }
+  # Beside the OCR there is still one model to choose, so nothing is asked.
+  out=$(ocr_benchmark "$OCR_ROW$CHAT_ROW") || status=1
+  [[ "$out" == *'Benchmark target: org/Chat (spark-vllm-chat, port 8000)'* ]] || status=1
+  out=$(ocr_benchmark "$OCR_ROW") && status=1
+  [[ "$out" == *'No running Spark vLLM models found'* ]] || status=1
+  for ref in ocr spark-vllm-ocr PaddlePaddle/PaddleOCR-VL-1.8; do
+    out=$(ocr_benchmark "$OCR_ROW$CHAT_ROW" "$ref") && status=1
+    [[ "$out" == *"'${ref}' is an OCR model"* ]] || status=1
+  done
+  unset -f ocr_benchmark
+  [[ "$status" == 0 ]] || printf '%s\n' "$out" >&2
+  rm -rf "$tmp"; [[ "$status" == 0 ]]
+}
+
 test_systemone_bundle_validates_api_and_runtime() {
   local tmp out status=0
   tmp=$(mktemp -d); make_prepared_bundle "$tmp/bundle"
@@ -3486,8 +3849,8 @@ test_bundle_sync_checks_git_catalog() {
   check_output=$(cd "$ROOT_DIR" && HOME="${tmp}/home" PATH="${fake_bin}:$PATH" \
     "$SPARK" bundle sync --check 2>&1)
   local ok=0
-  [[ "$output" == *"Synchronized 6 built-in bundle(s) into spark"* ]] || ok=1
-  [[ "$check_output" == *"Built-in bundles are synchronized (6)"* ]] || ok=1
+  [[ "$output" == *"Synchronized 7 built-in bundle(s) into spark"* ]] || ok=1
+  [[ "$check_output" == *"Built-in bundles are synchronized (7)"* ]] || ok=1
 
   standalone="${tmp}/standalone-spark"
   outside="${tmp}/outside"
@@ -3684,7 +4047,7 @@ test_alias_create_from_bundle_stores_bundle_and_adjustments() {
   local tmp fake_bin aliases output create_output
   tmp=$(mktemp -d); fake_bin="${tmp}/bin"; make_fake_bin "$fake_bin"
   make_model "${tmp}/home" "sakamakismile/Qwen3.8-27B-MTP-NVFP4" "$KV_CONFIG"
-  if ! create_output=$(printf 'b5\n\nn\n\n\n\n\n\nn\nfalse\n\n\n\n' | \
+  if ! create_output=$(printf 'b6\n\nn\n\n\n\n\n\nn\nfalse\n\n\n\n' | \
     HOME="${tmp}/home" PATH="${fake_bin}:$PATH" SPARK_ASSUME_INTERACTIVE=1 \
     "$SPARK" alias create qwen-bundle-alias 2>&1); then
     printf '%s\n' "$create_output" >&2
@@ -4944,6 +5307,248 @@ test_setup_full_check_runs_workspace_phase() {
     [[ "$out" == *"spark ws setup"* ]]
 }
 
+# --- Document OCR in setup, doctor and repair ---
+
+# Run a snippet with spark sourced from a copy that a stub then replaces, so the spark process
+# that installs the OCR is logged to calls.log instead of run. OCR_FAIL names a failing subcommand.
+ocr_fixture() {
+  local tmp="$1" snippet="$2"
+  [[ -d "${tmp}/bin" ]] || make_fake_bin "${tmp}/bin"
+  cp "$SPARK" "${tmp}/spark"
+  HOME="${tmp}/home" PATH="${tmp}/bin:$PATH" OCR_CALLS="${tmp}/calls.log" \
+    FAKE_DOCKER_INFO_EXIT="${FAKE_DOCKER_INFO_EXIT:-0}" bash -c '
+      source "$1"
+      cat > "$1" <<"STUB"
+#!/usr/bin/env bash
+printf "%s\n" "$*" >> "$OCR_CALLS"
+if IFS= read -r line; then printf "stdin: %s\n" "$line" >> "$OCR_CALLS"; fi
+[[ "$1" != "${OCR_FAIL:-}" ]]
+STUB
+      detect_target_platform
+      report() { printf "skipped=%d failed=%d\n" "${#SETUP_SKIPPED[@]}" "${#SETUP_FAILED[@]}"; }
+      SETUP_SKIPPED=(); SETUP_FAILED=()
+      eval "$2"
+    ' _ "${tmp}/spark" "$snippet" 2>&1
+}
+
+OCR_INSTALL_CALLS=$'pull paddleocr-vl\nrun paddleocr-vl --name ocr'
+
+test_setup_ocr_installs_without_prompts() {
+  local tmp out auto_yes status=0
+  for auto_yes in 0 1; do
+    tmp=$(mktemp -d)
+    out=$(printf 'n\nn\n' | ocr_fixture "$tmp" "step_ocr ${auto_yes} 0; report") || status=1
+    [[ "$(cat "${tmp}/calls.log")" == "$OCR_INSTALL_CALLS" ]] || status=1
+    [[ "$out" == *"ready as vllm/ocr"* && "$out" == *"skipped=0 failed=0"* && "$out" != *"[y/N]"* ]] || status=1
+    rm -rf "$tmp"
+  done
+  [[ "$status" -eq 0 ]]
+}
+
+test_setup_ocr_launches_pinned_bundle_and_keeps_main() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local tmp out again args status=0 run='source "$1"; detect_target_platform; SETUP_SKIPPED=(); step_ocr 1 0; printf "skipped=%d\n" "${#SETUP_SKIPPED[@]}"'
+  tmp=$(mktemp -d); make_fake_bin "${tmp}/bin"
+  make_model "${tmp}/home" PaddlePaddle/PaddleOCR-VL-1.8 "$KV_CONFIG" 7ce6ff8e4aac449e61f6086641912161b09216ae
+  printf '%s\n' '{"enabled":true,"port":4000,"providers":{"vllm":{"enabled":true}},"main":{"provider":"vllm","model":"Org/Chat"}}' \
+    > "${tmp}/home/.config/spark/gateway.json"
+  ocr_e2e() {
+    HOME="${tmp}/home" PATH="${tmp}/bin:$PATH" SPARK_TOTAL_MEM_GB=121 FAKE_DOCKER_INFO_EXIT=0 \
+      FAKE_MANAGED='spark-vllm-chat\tOrg/Chat\t8000\t60\t50\t5\tchat\n' \
+      FAKE_HF_ARGS_FILE="${tmp}/hf.log" FAKE_DOCKER_ARGS_FILE="${tmp}/docker.log" \
+      FAKE_DOCKER_STOP_FILE="${tmp}/stop.log" bash -c "$run" _ "$SPARK" 2>&1
+  }
+  out=$(ocr_e2e) || status=1
+  again=$(ocr_e2e) || status=1
+  args=$(grep -- '--name spark-vllm-ocr' "${tmp}/docker.log")
+  [[ "$out" == *"ready as vllm/ocr"* && "$out" == *"skipped=0"* ]] || status=1
+  grep -Fxq 'download PaddlePaddle/PaddleOCR-VL-1.8 --revision 7ce6ff8e4aac449e61f6086641912161b09216ae' "${tmp}/hf.log" || status=1
+  [[ "$(grep -c . <<<"$args")" == 1 && "$args" == *"--restart unless-stopped"* &&
+    "$args" == *"spark.instance=ocr"* && "$args" == *"spark.api=ocr"* && "$args" != *"--trust-remote-code"* ]] || status=1
+  [[ "$again" == *"OCR: ready"* && "$again" != *"launching"* ]] || status=1
+  jq -e '.main == {provider:"vllm",model:"Org/Chat"}' "${tmp}/home/.config/spark/gateway.json" >/dev/null || status=1
+  ! grep -qs 'spark-vllm-chat' "${tmp}/stop.log" || status=1
+  [[ "$status" -eq 0 ]] || printf '%s\n%s\n' "$out" "$again" >&2
+  rm -rf "$tmp"
+  [[ "$status" -eq 0 ]]
+}
+
+test_setup_ocr_remote_uses_target_spark() {
+  local tmp out status=0
+  tmp=$(mktemp -d); mkdir -p "${tmp}/remote/.local/bin"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "$HOME/calls.log"\n' > "${tmp}/remote/.local/bin/spark"
+  chmod +x "${tmp}/remote/.local/bin/spark"
+  out=$(FAKE_SSH_HOME="${tmp}/remote" ocr_fixture "$tmp" '
+    SETUP_TARGET=remote REMOTE_USER=me REMOTE_HOST=10.0.0.5 TGT_BACKEND=vllm
+    step_ocr 1 0; report') || status=1
+  [[ "$(cat "${tmp}/remote/calls.log")" == "$OCR_INSTALL_CALLS" && ! -e "${tmp}/calls.log" &&
+    "$out" == *"skipped=0 failed=0"* ]] || status=1
+  rm -rf "$tmp"
+  [[ "$status" -eq 0 ]]
+}
+
+test_setup_ocr_check_changes_nothing() {
+  local tmp out state status=0
+  tmp=$(mktemp -d)
+  for state in "" stopped unhealthy; do
+    out=$(FAKE_OCR_STATE="$state" FAKE_DOCKER_ARGS_FILE="${tmp}/docker.log" FAKE_DOCKER_STOP_FILE="${tmp}/docker.log" \
+      ocr_fixture "$tmp" 'step_ocr 1 1; report') || status=1
+    [[ "$out" == *"OCR: ${state:-missing}"* && "$out" == *"skipped=1 failed=0"* ]] || status=1
+  done
+  [[ ! -e "${tmp}/calls.log" && ! -e "${tmp}/docker.log" ]] || status=1
+  rm -rf "$tmp"
+  [[ "$status" -eq 0 ]]
+}
+
+test_setup_ocr_acts_on_state() {
+  local tmp out state expected status=0
+  for state in healthy starting stopped unhealthy crashing; do
+    tmp=$(mktemp -d)
+    case "$state" in
+      healthy|starting) expected="" ;;
+      stopped) expected="$OCR_INSTALL_CALLS" ;;
+      *) expected="${OCR_INSTALL_CALLS} --force" ;;
+    esac
+    out=$(FAKE_OCR_STATE="$state" ocr_fixture "$tmp" 'step_ocr 0 0; report') || status=1
+    [[ "$(cat "${tmp}/calls.log" 2>/dev/null)" == "$expected" && "$out" == *"skipped=0 failed=0"* ]] || {
+      printf '%s: %s\n' "$state" "$out" >&2; status=1; }
+    rm -rf "$tmp"
+  done
+  [[ "$status" -eq 0 ]]
+}
+
+test_setup_ocr_skips_without_vllm_or_docker() {
+  local tmp ollama no_docker status=0
+  tmp=$(mktemp -d)
+  ollama=$(ocr_fixture "$tmp" 'TGT_BACKEND=ollama; step_ocr 1 0; report') || status=1
+  no_docker=$(FAKE_DOCKER_INFO_EXIT=1 ocr_fixture "$tmp" 'step_ocr 1 0; report') || status=1
+  [[ "$ollama" == *"needs vLLM"* && "$ollama" == *"skipped=0 failed=0"* &&
+    "$no_docker" == *"Docker is not available"* && "$no_docker" == *"skipped=1 failed=0"* &&
+    ! -e "${tmp}/calls.log" ]] || status=1
+  rm -rf "$tmp"
+  [[ "$status" -eq 0 ]]
+}
+
+test_setup_ocr_failure_still_reaches_workspace() {
+  local tmp out step status=0
+  for step in pull run; do
+    tmp=$(mktemp -d)
+    out=$(OCR_FAIL="$step" ocr_fixture "$tmp" '
+      run_setup_wizard() { step_ocr "$1" "$2"; }
+      cmd_setup_full_workspace() { echo "workspace reached"; }
+      cmd_setup --yes --full; echo "rc=$?"') || status=1
+    [[ "$out" == *"could not be installed"* && "$out" == *"Skipped steps"*"OCR model"* &&
+      "$out" == *"workspace reached"* && "$out" == *"rc=0"* && "$out" != *"Setup incomplete"* ]] || status=1
+    [[ "$step" != pull || "$(cat "${tmp}/calls.log")" == "pull paddleocr-vl" ]] || status=1
+    rm -rf "$tmp"
+  done
+  [[ "$status" -eq 0 ]]
+}
+
+test_setup_ocr_runs_last_on_every_target() {
+  local tmp out status=0 stubs='
+    for step in $(compgen -A function step_); do eval "$step() { echo $step; }"; done
+    ctx_has() { [[ "$TGT_OS" == Linux ]]; }'
+  tmp=$(mktemp -d)
+  out=$(ocr_fixture "$tmp" "$stubs; TGT_OS=Linux; run_install_set 1 0") || status=1
+  [[ "$out" == *"step_gateway"*"step_control_plane_protect"$'\n'"step_ocr" ]] || status=1
+  out=$(ocr_fixture "$tmp" "$stubs; TGT_OS=Darwin TGT_BACKEND=ollama; run_install_set 1 0") || status=1
+  [[ "$out" == *"step_gateway"$'\n'"step_ocr" ]] || status=1
+  rm -rf "$tmp"
+  [[ "$status" -eq 0 ]]
+}
+
+test_doctor_reports_ocr_state() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local tmp json state expected status=0
+  tmp=$(mktemp -d); make_fake_bin "${tmp}/bin"
+  for state in healthy starting stopped unhealthy ""; do
+    case "$state" in healthy|starting) expected=ok ;; *) expected=fail ;; esac
+    json=$(HOME="${tmp}/home" PATH="${tmp}/bin:$PATH" FAKE_DOCKER_INFO_EXIT=0 FAKE_OCR_STATE="$state" \
+      "$SPARK" doctor --json 2>/dev/null || true)
+    jq -e --arg state "$expected" '.checks[] | select(.label == "OCR model") | .state == $state and
+      (.detail | contains("vllm/ocr")) and (if $state == "ok" then (.detail | contains("8801")) else .action == "spark repair" end)' \
+      <<<"$json" >/dev/null || { printf '%s: %s\n' "$state" "$json" >&2; status=1; }
+  done
+  json=$(HOME="${tmp}/home" PATH="${tmp}/bin:$PATH" "$SPARK" doctor --json 2>/dev/null || true)
+  jq -e '.checks[] | select(.label == "OCR model") | .state == "skipped"' <<<"$json" >/dev/null || status=1
+  json=$(HOME="${tmp}/home" PATH="${tmp}/bin:$PATH" SPARK_BACKEND=ollama SPARK_ACCEL=metal \
+    FAKE_DOCKER_INFO_EXIT=0 "$SPARK" doctor --json 2>/dev/null || true)
+  jq -e '[.checks[] | select(.label == "OCR model")] == []' <<<"$json" >/dev/null || status=1
+  rm -rf "$tmp"
+  [[ "$status" -eq 0 ]]
+}
+
+test_logs_default_ignores_ocr() {
+  local tmp out
+  tmp=$(mktemp -d); make_fake_bin "${tmp}/bin"
+  out=$(HOME="${tmp}/home" PATH="${tmp}/bin:$PATH" FAKE_NAMES='spark-vllm-ocr\nspark-vllm-chat\n' \
+    FAKE_MANAGED='spark-vllm-ocr\tPaddlePaddle/PaddleOCR-VL-1.8\t8801\t5\t2\t3\tocr\nspark-vllm-chat\tOrg/Chat\t8000\t60\t50\t5\tchat\n' \
+    FAKE_DOCKER_LOGS_FILE="${tmp}/logs.log" "$SPARK" logs 2>&1; cat "${tmp}/logs.log")
+  rm -rf "$tmp"
+  [[ "$out" == *"logs spark-vllm-chat"* && "$out" != *"Multiple models"* ]]
+}
+
+# The chat model is stubbed at its repair boundary; the OCR goes through the real helper.
+ocr_repair() {
+  local tmp="$1" config="$2" body="$3"
+  [[ -d "${tmp}/bin" ]] || make_fake_bin "${tmp}/bin"
+  printf '%s\n' "$config" > "${tmp}/home/.config/spark/gateway.json"
+  ocr_fixture "$tmp" "
+    model_server_repair() { echo \"chat \$3 check=\$1\"; ${CHAT_REPAIR:-:}; }
+    model_server_repair_gateway() { echo \"gateway check=\$1\"; }
+    rc=0
+    ${body} || rc=\$?
+    echo \"rc=\$rc\""
+}
+
+test_repair_restores_ocr_after_chat_model() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local tmp out main='{"main":{"provider":"vllm","model":"Org/Chat"}}' status=0
+  tmp=$(mktemp -d)
+  out=$(FAKE_DOCKER_STOP_FILE="${tmp}/stop.log" ocr_repair "$tmp" "$main" 'cmd_repair --yes') || status=1
+  [[ "$out" == *"chat Org/Chat check=0"*"OCR: ready"*"rc=0"* &&
+    "$(cat "${tmp}/calls.log")" == "$OCR_INSTALL_CALLS" && ! -e "${tmp}/stop.log" ]] || status=1
+  jq -e '.main.model == "Org/Chat"' "${tmp}/home/.config/spark/gateway.json" >/dev/null || status=1
+
+  # A chat launch that exits does not stop the OCR, and its status is kept.
+  rm -f "${tmp}/calls.log"
+  out=$(CHAT_REPAIR='exit 3' ocr_repair "$tmp" "$main" 'cmd_repair --yes') || status=1
+  [[ "$out" == *"rc=3"* && "$(cat "${tmp}/calls.log")" == "$OCR_INSTALL_CALLS" ]] || status=1
+  out=$(OCR_FAIL=run ocr_repair "$tmp" "$main" 'cmd_repair --yes') || status=1
+  [[ "$out" == *"rc=1"* ]] || status=1
+
+  # --check only reports, and the workspace repairs just its chat model.
+  rm -f "${tmp}/calls.log"
+  out=$(FAKE_OCR_STATE=stopped ocr_repair "$tmp" "$main" 'cmd_repair --check') || status=1
+  [[ "$out" == *"chat Org/Chat check=1"*"OCR: stopped"*"rc=1"* ]] || status=1
+  out=$(ocr_repair "$tmp" "$main" 'workspace_repair_model_server 0 1 Org/Chat') || status=1
+  [[ "$out" == *"chat Org/Chat check=0"*"rc=0"* && "$out" != *"OCR"* && ! -e "${tmp}/calls.log" ]] || status=1
+  rm -rf "$tmp"
+  [[ "$status" -eq 0 ]]
+}
+
+test_repair_never_uses_ocr_as_chat_model() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local tmp out ref status=0
+  local ocr_row='spark-vllm-ocr\tPaddlePaddle/PaddleOCR-VL-1.8\t8801\t5\t2\t3\tocr\n'
+  tmp=$(mktemp -d)
+  # Only the OCR runs, as right after setup: no chat model, but the OCR and gateway are repaired.
+  out=$(FAKE_MANAGED="$ocr_row" FAKE_OCR_STATE=healthy ocr_repair "$tmp" '{"main":{"provider":"vllm","model":"ocr"}}' 'cmd_repair --yes') || status=1
+  [[ "$out" == *"No chat model is selected"*"gateway check=0"*"OCR: ready"*"rc=0"* && "$out" != *"chat "*"check="*"gateway"* ]] || status=1
+  # With one chat model next to it, the choice is not ambiguous.
+  out=$(FAKE_MANAGED="${ocr_row}"'spark-vllm-chat\tOrg/Chat\t8000\t60\t50\t5\tchat\n' FAKE_OCR_STATE=healthy \
+    ocr_repair "$tmp" '{}' 'cmd_repair --yes') || status=1
+  [[ "$out" == *"chat Org/Chat check=0"*"rc=0"* ]] || status=1
+  for ref in ocr paddleocr-vl PaddlePaddle/PaddleOCR-VL-1.8; do
+    out=$(ocr_repair "$tmp" '{}' "(cmd_repair --model ${ref} --yes)") || status=1
+    [[ "$out" == *"cannot be the chat model"*"rc=1"* && "$out" != *"check="* ]] || status=1
+  done
+  [[ ! -e "${tmp}/calls.log" ]] || status=1
+  rm -rf "$tmp"
+  [[ "$status" -eq 0 ]]
+}
+
 # --- spark ws ---
 make_min_workspace_config() {
   local home="$1" dir
@@ -5377,6 +5982,7 @@ test_repair_starts_model_with_requested_policy() {
     gateway_set_main_model() { :; }
     gateway_rendered_config_ready() { return 0; }
     cmd_run() { printf "%s\n" "$*"; }
+    ocr_ensure() { :; }
     cmd_repair --model Org/Model --yes --tools --max-len 65536 --no-mtp
   ' _ "$SPARK")
   rm -rf "$tmp"
@@ -5391,6 +5997,7 @@ test_repair_defaults_to_litellm_main_model() {
   out=$(HOME="${tmp}/home" bash -c '
     source "$1"
     model_server_repair() { printf "%s\n" "$*"; }
+    ocr_ensure() { :; }
     cmd_repair --yes
   ' _ "$SPARK")
   rm -rf "$tmp"
@@ -5412,6 +6019,7 @@ test_repair_restarts_model_without_tool_calling() {
     gateway_set_main_model() { :; }
     gateway_rendered_config_ready() { return 0; }
     cmd_run() { printf "%s\n" "$*"; }
+    ocr_ensure() { :; }
     cmd_repair --model Org/Model --yes --tools --max-len 65536 --no-mtp
   ' _ "$SPARK")
   rm -rf "$tmp"
@@ -5799,6 +6407,54 @@ test_workspace_setup_writes_compose_names() {
     [[ "$compose_mode" == "644" ]] &&
     [[ "$gateway_mode" == "600" ]] &&
     [[ "$litellm_mode" == "600" ]]
+}
+
+test_workspace_model_choice_skips_ocr() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local tmp fake_bin only_ocr check picker list
+  tmp=$(mktemp -d); fake_bin="${tmp}/bin"; make_fake_bin "$fake_bin"
+  printf '{"enabled":true}\n' > "${tmp}/home/.config/spark/gateway.json"
+  make_cached_model "${tmp}/home" "PaddlePaddle/PaddleOCR-VL-1.8"
+  only_ocr=$(HOME="${tmp}/home" PATH="${fake_bin}:$PATH" FAKE_TAILSCALE_STATUS_EXIT=0 \
+    "$SPARK" ws setup --task-manager vikunja --check 2>&1 </dev/null || true)
+  # The OCR sorts before this chat model in the cache.
+  make_cached_model "${tmp}/home" "Zeta/Chat"
+  check=$(HOME="${tmp}/home" PATH="${fake_bin}:$PATH" FAKE_TAILSCALE_STATUS_EXIT=0 \
+    "$SPARK" ws setup --task-manager vikunja --check 2>&1 </dev/null || true)
+  picker=$(printf '1\n' | HOME="${tmp}/home" PATH="${fake_bin}:$PATH" SPARK_ASSUME_INTERACTIVE=1 \
+    FAKE_TAILSCALE_STATUS_EXIT=0 "$SPARK" ws setup --task-manager vikunja --check 2>&1 || true)
+  list=$(HOME="${tmp}/home" PATH="${fake_bin}:$PATH" "$SPARK" list 2>&1 || true)
+  rm -rf "$tmp"
+  [[ "$only_ocr" == *"No downloaded models found for Hermes"* ]] &&
+    [[ "$check" == *"Model candidate: Zeta/Chat"* ]] &&
+    [[ "$picker" == *"[1] Zeta/Chat"* && "$picker" == *"Model is not running: Zeta/Chat"* ]] &&
+    [[ "$picker" != *"PaddleOCR-VL"* ]] &&
+    [[ "$list" == *"PaddlePaddle/PaddleOCR-VL-1.8"* && "$list" == *"Zeta/Chat"* ]]
+}
+
+test_workspace_setup_rejects_ocr_model() {
+  local tmp fake_bin ref out status=0
+  tmp=$(mktemp -d); fake_bin="${tmp}/bin"; make_fake_bin "$fake_bin"
+  make_cached_model "${tmp}/home" "PaddlePaddle/PaddleOCR-VL-1.8"
+  for ref in ocr paddleocr-vl PaddlePaddle/PaddleOCR-VL-1.8; do
+    out=$(HOME="${tmp}/home" PATH="${fake_bin}:$PATH" FAKE_TAILSCALE_STATUS_EXIT=0 \
+      "$SPARK" ws setup --task-manager vikunja --yes --model "$ref" 2>&1 </dev/null) && status=1
+    [[ "$out" == *"Hermes needs a chat model; ${ref} is the OCR model"* ]] || status=1
+  done
+  out=$(HOME="${tmp}/home" PATH="${fake_bin}:$PATH" \
+    "$SPARK" ws setup --task-manager vikunja --yes --model ocr --remote user@host 2>&1 </dev/null) && status=1
+  [[ "$out" == *"ocr is the OCR model"* ]] || status=1
+  [[ ! -e "${tmp}/home/.config/spark/workspace" && ! -e "${tmp}/home/.config/spark/gateway.json" ]] || status=1
+  rm -rf "$tmp"
+  [[ "$status" == 0 ]]
+}
+
+test_setup_full_rejects_ocr_model_before_installing() {
+  local tmp out rc=0
+  tmp=$(mktemp -d); make_fake_bin "$tmp/bin"
+  out=$(printf '1\n' | HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$SPARK" setup --full --yes --model ocr 2>&1) || rc=$?
+  rm -rf "$tmp"
+  [[ "$rc" == 1 && "$out" == *"ocr is the OCR model"* && "$out" != *"what do you want to set up"* ]]
 }
 
 test_workspace_setup_registers_dsh_on_first_run() (
@@ -11374,6 +12030,20 @@ run_test "v2 bundles support integrated speculation and no speculation" test_bun
 run_test "bundle revision identity includes file and directory permissions" test_bundle_revision_hash_tracks_permissions
 run_test "System One bundle launches its custom runtime with bounded memory" test_systemone_bundle_launch_uses_custom_runtime
 run_test "System One bundle preserves the chat main selection" test_systemone_bundle_cannot_replace_chat_main
+run_test "OCR bundle launches pinned, offline and restarted by Docker" test_ocr_bundle_launches_pinned_and_restarts_with_docker
+run_test "OCR relaunched on another port moves only its LiteLLM route" test_ocr_relaunch_on_another_port_moves_only_its_route
+run_test "OCR is refused as main before anything changes" test_ocr_is_refused_as_main_before_any_change
+run_test "OCR left as main is never published nor stopped" test_ocr_stale_main_is_never_published_nor_stopped
+run_test "OCR alias captures and replays its bundle" test_ocr_alias_capture_replays_its_bundle
+run_test "OCR launched without its bundle is not a chat model" test_ocr_without_its_bundle_is_not_a_chat_model
+run_test "ocr is reserved as an instance name for the OCR model" test_ocr_instance_name_is_reserved
+run_test "OCR reservation counts when sizing the chat model" test_ocr_reservation_counts_for_the_chat_model
+run_test "port checks see foreign containers and listeners" test_port_in_use_sees_foreign_containers_and_listeners
+run_test "a port held outside Spark is never launched on" test_port_held_outside_spark_is_never_launched_on
+run_test "stop and logs without argument skip the OCR" test_stop_and_logs_without_argument_skip_the_ocr
+run_test "status lists the OCR but needs a chat model to be operational" test_status_ocr_alone_is_listed_but_not_operational
+run_test "dashboard still suggests a chat model beside the OCR" test_dashboard_ocr_alone_still_suggests_a_chat_model
+run_test "benchmark never selects the OCR" test_benchmark_never_selects_the_ocr
 run_test "System One bundle validates its API and launcher" test_systemone_bundle_validates_api_and_runtime
 run_test "System One aliases capture and replay the custom runtime" test_systemone_alias_capture_replays_custom_runtime
 run_test "bundle archives preserve permissions and symlinks under a restrictive umask" test_bundle_archive_preserves_metadata
@@ -11589,6 +12259,18 @@ run_test "setup --host never disables password SSH" test_setup_host_no_disable_p
 run_test "setup --server installs the same set (parity)" test_setup_server_check_parity
 run_test "setup rejects unknown flags" test_setup_unknown_flag_fails
 run_test "setup --full --check runs workspace phase" test_setup_full_check_runs_workspace_phase
+run_test "setup installs the OCR without prompts" test_setup_ocr_installs_without_prompts
+run_test "setup launches the pinned OCR bundle and keeps main" test_setup_ocr_launches_pinned_bundle_and_keeps_main
+run_test "remote setup installs the OCR with the target spark" test_setup_ocr_remote_uses_target_spark
+run_test "setup --check reports the OCR without changes" test_setup_ocr_check_changes_nothing
+run_test "setup relaunches the OCR only when it is down" test_setup_ocr_acts_on_state
+run_test "setup skips the OCR without vLLM or Docker" test_setup_ocr_skips_without_vllm_or_docker
+run_test "setup --full continues when the OCR fails" test_setup_ocr_failure_still_reaches_workspace
+run_test "setup runs the OCR step last" test_setup_ocr_runs_last_on_every_target
+run_test "doctor reports the OCR state" test_doctor_reports_ocr_state
+run_test "logs without a model ignores the OCR" test_logs_default_ignores_ocr
+run_test "repair restores the OCR after the chat model" test_repair_restores_ocr_after_chat_model
+run_test "repair never uses the OCR as chat model" test_repair_never_uses_ocr_as_chat_model
 run_test "setup --full continues after swap reconcile" test_setup_full_continues_after_swap_reconcile
 run_test "help text tracks current CLI" test_help_text_tracks_current_cli
 run_test "workspace help renders only as ws" test_workspace_help_and_command
@@ -11629,6 +12311,9 @@ run_test "workspace setup rejects invalid Tailscale mode" test_workspace_setup_r
 run_test "workspace setup rejects invalid Docker image refs" test_workspace_setup_rejects_bad_image_ref
 run_test "workspace setup rejects multiline secrets" test_workspace_setup_rejects_multiline_secret
 run_test "workspace setup writes compose services without spark prefix" test_workspace_setup_writes_compose_names
+run_test "workspace model choice skips the OCR model" test_workspace_model_choice_skips_ocr
+run_test "workspace setup rejects the OCR model for Hermes" test_workspace_setup_rejects_ocr_model
+run_test "setup --full rejects the OCR as Hermes model before installing" test_setup_full_rejects_ocr_model_before_installing
 run_test "workspace setup registers and approves DSH unattended" test_workspace_setup_registers_dsh_on_first_run
 run_test "workspace setup fast-paths healthy workspace" test_workspace_setup_healthy_fast_path_no_mutation
 run_test "workspace setup repairs compose drift without Hermes onboard" test_workspace_setup_repairs_compose_drift_without_hermes_onboard

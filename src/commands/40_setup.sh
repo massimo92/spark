@@ -736,6 +736,73 @@ step_swap_ensure() {
   fi
 }
 
+# --- Document OCR: always installed on vLLM targets, next to the chat model ---
+
+# Print "<state> <port>" for the OCR on the active target: healthy, starting, unhealthy,
+# stopped, missing, or unknown when Docker does not answer. Uses only docker and curl,
+# because the target's spark may be old or absent.
+ocr_state() {
+  local state
+  state=$(ctx_run 'docker info >/dev/null 2>&1 || exit 1
+    name=$(docker ps -a --filter label=spark.managed=1 --filter label=spark.instance='"$OCR_INSTANCE"' \
+      --filter label=spark.api=ocr --format "{{.Names}}" | head -1)
+    [ -n "$name" ] || { echo missing; exit 0; }
+    set -- $(docker inspect -f "{{.State.Running}} {{.State.Status}} {{.RestartCount}} {{.State.StartedAt}} {{index .Config.Labels \"spark.port\"}}" "$name")
+    [ "$1" = true ] || { echo stopped; exit 0; }
+    curl -fsS --max-time 5 "http://127.0.0.1:$5/v1/models" >/dev/null 2>&1 && { echo "healthy $5"; exit 0; }
+    started=$(date -d "$4" +%s 2>/dev/null || date -ujf %Y-%m-%dT%H:%M:%S "${4%%.*}" +%s 2>/dev/null || echo 0)
+    # A crash loop always looks recently started; only the restart count gives it away.
+    if [ "$2" = running ] && [ "$3" = 0 ] && [ $(($(date +%s) - started)) -lt 600 ]; then
+      echo "starting $5"
+    else
+      echo "unhealthy $5"
+    fi' 2>/dev/null) || true
+  printf '%s\n' "${state:-unknown}"
+}
+
+# Download the pinned revision, then launch, with the target's own spark. A separate process
+# keeps its failures out of the caller, and without stdin nothing can prompt.
+ocr_install() {  # $1 = extra run flag
+  local bin='"$HOME/.local/bin/spark"'
+  if [[ "$SETUP_TARGET" != "remote" ]]; then
+    printf -v bin '%q' "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+  fi
+  ctx_run "${TGT_PATH} ${bin} pull ${OCR_BUNDLE} </dev/null && ${bin} run ${OCR_BUNDLE} --name ${OCR_INSTANCE}${1:+ $1} </dev/null"
+}
+
+# Install or start the OCR unless it is already up. Fails when it stays down, or when it is
+# down and check_only forbids changes. Shared by setup and repair.
+ocr_ensure() {
+  local check_only="$1" state port force=""
+  read -r state port <<<"$(ocr_state)"
+  case "$state" in
+    healthy)   info "OCR: ready as vllm/${OCR_INSTANCE} (port ${port})"; return 0 ;;
+    starting)  info "OCR: still loading (port ${port})"; return 0 ;;
+    unknown)   warn "OCR: Docker is not available"; return 1 ;;
+    unhealthy) force="--force" ;;
+  esac
+  if [[ "$check_only" == "1" ]]; then
+    warn "OCR: ${state}"
+    return 1
+  fi
+  printf "  OCR: %s; launching %s...\n" "$state" "$OCR_BUNDLE"
+  if ! ocr_install "$force"; then
+    warn "OCR: could not be installed or started; see the messages above, then run spark repair"
+    return 1
+  fi
+  info "OCR: ready as vllm/${OCR_INSTANCE}"
+}
+
+# Never a setup failure: setup --full must still reach the workspace without the OCR.
+step_ocr() {
+  local check_only="$2"
+  if [[ "$TGT_BACKEND" != "vllm" ]]; then
+    info "OCR: skipped, it needs vLLM"
+    return 0
+  fi
+  ocr_ensure "$check_only" || setup_skip "OCR model (vllm/${OCR_INSTANCE})"
+}
+
 # The one install set — identical software whether the target is local or remote.
 run_install_set() {
   local auto_yes="$1" check_only="$2"
@@ -760,6 +827,8 @@ run_install_set() {
     step_earlyoom "$auto_yes" "$check_only"
     step_control_plane_protect "$auto_yes" "$check_only"
   fi
+  # Last, so the machine is protected before a model loads.
+  step_ocr "$auto_yes" "$check_only"
 }
 
 # --- Client-side helpers (run on the controller in remote mode) ---
@@ -1122,12 +1191,37 @@ model_server_resolve_repair_model() {
   if [[ -f "$GATEWAY_CONFIG" ]]; then
     configured=$(jq -r '.main.model // ""' "$GATEWAY_CONFIG" 2>/dev/null || true)
   fi
+  ! is_ocr_ref "$configured" || configured=""
   [[ -n "$configured" ]] && { printf '%s\n' "$configured"; return 0; }
   while IFS=$'\t' read -r name model port rest; do
     [[ -n "$model" ]] || continue
     count=$((count + 1)); only="$model"
-  done < <(list_managed_containers)
-  [[ "$count" -eq 1 ]] && printf '%s\n' "$only"
+  done < <(list_containers_except_ocr)
+  [[ "$count" -ne 1 ]] || printf '%s\n' "$only"
+}
+
+# Check LiteLLM, or refresh or start it so it serves the current models.
+model_server_repair_gateway() {
+  local check_only="$1" auto_yes="$2" running=0
+  docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${GATEWAY_CONTAINER}$" && running=1
+  if [[ "$check_only" == "1" ]]; then
+    [[ "$running" == "1" ]] || { err "LiteLLM gateway is not running"; return 1; }
+    gateway_rendered_config_ready || { err "LiteLLM rendered configuration is stale"; return 1; }
+    return 0
+  fi
+  if [[ "$running" == "1" ]]; then
+    if ! gateway_rendered_config_ready; then
+      info "Refreshing LiteLLM routes"
+      gateway_restart || { err "Could not refresh LiteLLM gateway"; return 1; }
+    else
+      info "LiteLLM gateway: running"
+    fi
+  else
+    if [[ "$auto_yes" != "1" ]] && ! confirm "Start the LiteLLM gateway now?"; then
+      return 1
+    fi
+    gateway_start || { err "Could not start LiteLLM gateway"; return 1; }
+  fi
 }
 
 model_server_repair() {
@@ -1188,34 +1282,15 @@ model_server_repair() {
       err "LiteLLM main does not target ${provider}/${model}"
       return 1
     }
-    docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${GATEWAY_CONTAINER}$" || {
-      err "LiteLLM gateway is not running"
-      return 1
-    }
-    gateway_rendered_config_ready || {
-      err "LiteLLM rendered configuration is stale"
-      return 1
-    }
-    return 0
+    model_server_repair_gateway 1 "$auto_yes"
+    return $?
   fi
 
   gateway_set_main_model "$provider" "$model" || {
     err "Could not select LiteLLM main model"
     return 1
   }
-  if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${GATEWAY_CONTAINER}$"; then
-    if ! gateway_rendered_config_ready; then
-      info "Refreshing LiteLLM main route"
-      gateway_restart || { err "Could not refresh LiteLLM gateway"; return 1; }
-    else
-      info "LiteLLM gateway: running"
-    fi
-  else
-    if [[ "$auto_yes" != "1" ]] && ! confirm "Start the LiteLLM gateway now?"; then
-      return 1
-    fi
-    gateway_start || { err "Could not start LiteLLM gateway"; return 1; }
-  fi
+  model_server_repair_gateway 0 "$auto_yes"
 }
 
 cmd_repair_help() {
@@ -1225,12 +1300,13 @@ cmd_repair_help() {
 
   Repairs the model server created by spark setup: the selected model, LiteLLM,
   and the static main route. It never repairs the agent workspace.
+  With vLLM it also restores the document OCR model (vllm/${OCR_INSTANCE}), after the chat model.
 
 EOF
 }
 
 cmd_repair() {
-  local auto_yes=0 check_only=0 model="" require_tools=0 minimum_context="" disable_mtp=0
+  local auto_yes=0 check_only=0 model="" require_tools=0 minimum_context="" disable_mtp=0 restore_ocr=1 rc=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --yes) auto_yes=1; shift ;;
@@ -1243,10 +1319,33 @@ cmd_repair() {
       *) die "Unknown repair flag: $1" ;;
     esac
   done
+  ! is_ocr_ref "$model" || die "The OCR model cannot be the chat model" \
+    "Restore it with: spark repair (without --model)"
+  # The agent workspace repairs only its chat model (SPARK_REPAIR_SKIP_OCR=1).
+  [[ "$BACKEND" == "vllm" && "${SPARK_REPAIR_SKIP_OCR:-0}" != "1" ]] || restore_ocr=0
   model=$(model_server_resolve_repair_model "$model")
-  [[ -n "$model" ]] || die "No model selected for repair" "Use: spark repair --model ORG/MODEL"
+  [[ -n "$model" || "$restore_ocr" == "1" ]] || die "No model selected for repair" "Use: spark repair --model ORG/MODEL"
   printf "\n  ${BOLD}spark repair${NC} — model server\n\n"
-  model_server_repair "$check_only" "$auto_yes" "$model" "$require_tools" "$minimum_context" "$disable_mtp"
+  if [[ "$restore_ocr" == "0" ]]; then
+    model_server_repair "$check_only" "$auto_yes" "$model" "$require_tools" "$minimum_context" "$disable_mtp"
+    return $?
+  fi
+
+  # The chat model goes first: it has priority for memory.
+  if [[ -n "$model" ]]; then
+    # A failed launch exits. The subshell contains it, with errexit still on, so the OCR
+    # is restored either way.
+    set +e
+    (set -e; model_server_repair "$check_only" "$auto_yes" "$model" "$require_tools" "$minimum_context" "$disable_mtp")
+    rc=$?
+    set -e
+  else
+    warn "No chat model is selected. Select one with: spark repair --model ORG/MODEL"
+    model_server_ensure_gateway_config "$check_only" vllm &&
+      model_server_repair_gateway "$check_only" "$auto_yes" || rc=1
+  fi
+  ocr_ensure "$check_only" || [[ "$rc" -ne 0 ]] || rc=1
+  return "$rc"
 }
 
 cmd_setup_help() {
@@ -1255,6 +1354,8 @@ cmd_setup_help() {
   ${BOLD}Usage:${NC} spark setup [--check] [--yes] [--full] [--model MODEL] [--tailscale-mode services|ports] [--funnel-action reset|abort]
 
   Sets up this machine, or a remote machine over SSH, as a model server.
+  With vLLM it always installs the document OCR model, served through LiteLLM as vllm/${OCR_INSTANCE}.
+  If the OCR cannot start, setup skips it and continues.
   With --full, also sets up the private agent workspace.
 
   ${BOLD}Flags:${NC}
@@ -1326,6 +1427,8 @@ cmd_setup() {
   done
 
   [[ -z "$full_plugins" || "$full" == 1 ]] || die '--plugins requires --full'
+  ! is_ocr_ref "$full_model" || die "Hermes needs a chat model; ${full_model} is the OCR model" \
+    "spark setup installs the OCR by itself; choose a chat model with --model"
 
   SETUP_SKIPPED=()
   SETUP_FAILED=()

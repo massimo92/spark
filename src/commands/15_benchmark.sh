@@ -9,7 +9,8 @@ cmd_benchmark_help() {
   ${BOLD}Usage:${NC} spark benchmark [flags] [-- <GuideLLM args...>]
 
   Benchmarks a running Spark vLLM model with GuideLLM. One running model is
-  selected automatically; with several, Spark asks which one to test.
+  selected automatically; with several, Spark asks which one to test. The OCR
+  model is not a chat model: it is never selected and cannot be benchmarked.
 
   ${BOLD}Flags:${NC}
     --model <ref>         Select a running instance non-interactively: an
@@ -41,15 +42,27 @@ cmd_benchmark_help() {
 EOF
 }
 
+benchmark_refuse_ocr() {
+  die "'$1' is an OCR model; spark benchmark only measures chat models" \
+    "Run 'spark status' to see active instances."
+}
+
 benchmark_select_model() {
-  local requested="$1" name model port need wt kv instance route choice i
+  local requested="$1" name model port need wt kv instance route choice i api
   local -a models=() ports=() names=() instances=() matches=()
 
+  ! is_ocr_ref "$requested" || benchmark_refuse_ocr "$requested"
   while IFS=$'\t' read -r name model port need wt kv instance route; do
     [[ -n "$name" && -n "$model" ]] || continue
     is_safe_model_ref "$model" || continue
     is_port "$port" || continue
-    [[ "$(model_api_kind "$name")" != systemone ]] || continue
+    api=$(model_api_kind "$name")
+    [[ "$api" != systemone ]] || continue
+    if [[ "$api" == ocr ]]; then
+      [[ "$requested" != "$instance" && "$requested" != "$name" && "$requested" != "$model" ]] \
+        || benchmark_refuse_ocr "$requested"
+      continue
+    fi
     names+=("$name"); models+=("$model"); ports+=("$port"); instances+=("${instance:-$name}")
   done < <(list_managed_containers)
 

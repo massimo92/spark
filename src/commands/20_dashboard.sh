@@ -189,7 +189,7 @@ dashboard_next_steps_html() {
     dashboard_row_html warn "Start gateway" "spark gateway start"
     any=1
   fi
-  if [[ "$BACKEND" == "vllm" && "$(count_running_vllm_models)" -eq 0 ]]; then
+  if [[ "$BACKEND" == "vllm" ]] && ! non_ocr_model_running; then
     dashboard_row_html warn "Start model" "spark models recommend; spark run <model>"
     any=1
   elif [[ "$BACKEND" == "ollama" && "$(count_loaded_ollama_models)" -eq 0 ]]; then
@@ -213,7 +213,7 @@ dashboard_write_html() {
   gw_state="stopped"; gateway_api_ready && gw_state="ready" || { gateway_running_state && gw_state="not-ready" || true; }
   ws_state="missing"; workspace_configured && ws_state="configured"
   models_state="missing"
-  if [[ "$BACKEND" == "vllm" && "$(count_running_vllm_models)" -gt 0 ]]; then models_state="running"; fi
+  if [[ "$BACKEND" == "vllm" ]] && non_ocr_model_running; then models_state="running"; fi
   if [[ "$BACKEND" == "ollama" && "$(count_loaded_ollama_models)" -gt 0 ]]; then models_state="running"; fi
 
   {

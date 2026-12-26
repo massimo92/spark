@@ -51,7 +51,22 @@ gateway_save_config() {
   chmod 600 "$tmp" && mv "$tmp" "$GATEWAY_CONFIG"
 }
 
-gateway_set_main_model() { gateway_with_lock gateway_set_main_model_locked "$@"; }
+# True when a LiteLLM main reference names the OCR model or resolves to it.
+main_target_is_ocr() {
+  local provider="$1" ref="$2" name
+  [[ "$provider" == vllm ]] || return 1
+  ! is_ocr_ref "$ref" || return 0
+  name=$(main_ref_row "$ref" | cut -f1 || true)
+  [[ -n "$name" && "$(model_api_kind "$name")" == ocr ]]
+}
+
+gateway_set_main_model() {
+  if main_target_is_ocr "$1" "$2"; then
+    err "OCR models cannot be the chat main model"
+    return 1
+  fi
+  gateway_with_lock gateway_set_main_model_locked "$@"
+}
 gateway_set_main_model_locked() {
   local provider="$1" model="$2" config updated
   config=$(gateway_load_config)
@@ -93,7 +108,8 @@ gateway_generate_litellm_yaml() {
     local need wt kv instance route served main_container="" seen_routes=$'\n'
     # Instances of one model get distinct routes: vllm/<model> for the default
     # instance, vllm/<instance> otherwise. Main follows the stored route name.
-    if [[ "$main_provider" == "vllm" && -n "$main_model" ]]; then
+    # A stored main that names the OCR is stale: publish no main rather than it.
+    if [[ "$main_provider" == "vllm" && -n "$main_model" ]] && ! main_target_is_ocr vllm "$main_model"; then
       main_container=$(main_ref_row "$main_model" | cut -f1 || true)
     fi
     while IFS=$'\t' read -r name model port need wt kv instance route; do

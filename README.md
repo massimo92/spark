@@ -27,7 +27,7 @@ http://localhost:4000/v1
 
 `spark` has two layers:
 
-1. **Model server**: detects hardware, installs vLLM or Ollama, starts LiteLLM, sizes models, and exposes one API.
+1. **Model server**: detects hardware, installs vLLM or Ollama, starts LiteLLM, sizes models, and exposes one API. On vLLM hosts it includes a [document OCR model](#document-ocr).
 2. **Agent workspace**: optional private working environment for tasks and automations.
 
 The CLI is one product: from clean OS to daily local-agent setup. Use `spark setup` for only the
@@ -128,6 +128,29 @@ New vLLM model containers use Docker's `unless-stopped` restart policy, includin
 aliases and bundles. They restart after a host reboot or process failure; models
 you explicitly stop stay stopped. Existing containers pick up this policy when
 recreated with `spark run`.
+
+### Document OCR
+
+On vLLM hosts, `spark setup` always installs a small document OCR model next to
+the chat model: PaddleOCR-VL 1.8, as the instance `ocr`. Clients use the LiteLLM
+route `vllm/ocr`; Spark assigns the port, so do not depend on it. See
+[the bundle](bundles/vllm/paddleocr-vl/README.md) for a request example, memory
+use and license.
+
+- Setup installs it without asking, also with `--yes`. It leaves a healthy OCR
+  alone and starts a stopped one. If it does not fit in memory or fails to
+  start, setup warns, skips it and continues; no other model is stopped.
+- `spark doctor` reports it and `spark repair` restores it without touching the
+  chat model. `spark setup --check` only reports.
+- It is never the chat model: `main`, Hermes, the DSH model list, `spark
+  benchmark` and the default of `spark stop` and `spark logs` ignore it. Name it
+  to act on it, for example `spark stop ocr`. `spark stop --all` includes it.
+  No other model can take the instance name `ocr`.
+- It reserves 10% of the host memory. On a host that needs that memory, stop it
+  with `spark stop ocr`; the next `spark setup` or `spark repair` installs it
+  again.
+
+Ollama hosts skip it: the model needs vLLM.
 
 ## Gateway credentials and providers
 
@@ -361,12 +384,12 @@ spark run <alias> --kv-cache-memory-bytes 12G  # change arguments for this run o
 spark run <alias> --explain  # inspect its resolved, non-destructive launch plan
 spark benchmark              # public GuideLLM benchmark of a running vLLM model
 spark logs [instance|model] # model logs
-spark stop [instance|model|--all]  # stop running models
+spark stop [instance|model|--all]  # no argument: the only running chat model
 spark down                   # stop all model and gateway services
 ```
 
 `spark benchmark` uses GuideLLM and the public Open-Platypus dataset. It selects
-the only running vLLM model automatically, or asks when several are active.
+the only running chat model automatically, or asks when several are active.
 Results are saved as JSON, CSV, HTML, and a reproducibility manifest. Use
 `spark benchmark --help` for profiles, fixed request/duration limits, thinking
 control, output length, dataset overrides, and direct GuideLLM passthrough after
@@ -503,8 +526,8 @@ Use `spark ws doctor --strict` before treating it as production-ready.
 Recovery is intentionally manual: Spark does not install a periodic repair job,
 user systemd service, or `linger`. `spark ws doctor` checks Hermes/NemoClaw MCP
 state and both OpenShell forwards. `spark repair --yes` repairs the model server
-(selected model, LiteLLM, and `main`). `spark ws repair --yes` calls that base
-repair, then repairs Hermes and the workspace proxies; when MCP state drifted,
+(selected model, LiteLLM, `main`, and the OCR). `spark ws repair --yes` calls that
+base repair without the OCR, then repairs Hermes and the workspace proxies; when MCP state drifted,
 it uses NemoHermes' transactional rebuild and reapplies the configured
 task-manager access. It does not delete n8n data.
 If a broken sandbox cannot be backed up, repair stops rather than lose Hermes
@@ -515,7 +538,7 @@ unrecoverable Hermes state, but still does not recreate n8n or its database.
 
 ```bash
 spark doctor                 # find what is broken
-spark repair --yes           # restore selected model + LiteLLM main route
+spark repair --yes           # restore selected model + LiteLLM main route + OCR
 spark ws repair --yes        # then restore the optional agent workspace
 spark reinstall --yes        # clean reinstall: removes state/models, then setup
 spark reinstall --yes --keep-models
@@ -597,7 +620,9 @@ Spark invokes that command with the model and its effective vLLM-shaped flags
 (revision, port, host, memory fraction, context and concurrency). The adapter
 owns translation into its engine, and must expose `/health`, `/v1/models` and
 `POST /v1/systemone`. Its actual command is verified when capturing an alias.
-Bundles without `api` retain their existing chat contract.
+Bundles without `api` retain their existing chat contract. `"api": {"type":
+"ocr"}` marks a model that speaks the chat-completions API but must never be
+selected as a chat model.
 
 `spark status --json` adds `api: "systemone"`, the direct decision endpoint and
 the gateway model id. Memory accounting includes both chat and decision

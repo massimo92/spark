@@ -457,9 +457,26 @@ workspace_main_model() {
   printf '%s\n' "$legacy_model"
 }
 
+# The downloaded models Hermes may use: the spark list rows without the OCR model.
+workspace_collect_chat_models() {
+  local i
+  collect_downloaded_models
+  for i in "${!MODEL_LIST_MODELS[@]}"; do
+    is_ocr_ref "${MODEL_LIST_MODELS[$i]}" || continue
+    unset "MODEL_LIST_MODELS[$i]" "MODEL_LIST_SIZES[$i]" "MODEL_LIST_AGES[$i]" \
+      "MODEL_LIST_BYTES[$i]" "MODEL_LIST_STATUS[$i]"
+  done
+  # Close the gap: the picker numbers rows by index.
+  MODEL_LIST_MODELS=(${MODEL_LIST_MODELS[@]+"${MODEL_LIST_MODELS[@]}"})
+  MODEL_LIST_SIZES=(${MODEL_LIST_SIZES[@]+"${MODEL_LIST_SIZES[@]}"})
+  MODEL_LIST_AGES=(${MODEL_LIST_AGES[@]+"${MODEL_LIST_AGES[@]}"})
+  MODEL_LIST_BYTES=(${MODEL_LIST_BYTES[@]+"${MODEL_LIST_BYTES[@]}"})
+  MODEL_LIST_STATUS=(${MODEL_LIST_STATUS[@]+"${MODEL_LIST_STATUS[@]}"})
+}
+
 workspace_model_in_list() {
   local model="$1" i
-  collect_downloaded_models
+  workspace_collect_chat_models
   for i in "${!MODEL_LIST_MODELS[@]}"; do
     [[ "${MODEL_LIST_MODELS[$i]}" == "$model" && "${MODEL_LIST_STATUS[$i]:-complete}" == "complete" ]] && return 0
   done
@@ -468,7 +485,7 @@ workspace_model_in_list() {
 
 workspace_select_model() {
   local requested="$1" choice i state
-  collect_downloaded_models
+  workspace_collect_chat_models
   if [[ -n "$requested" ]]; then
     workspace_model_in_list "$requested" || die "Model not found or not fully downloaded in spark list: $requested"
     printf '%s\n' "$requested"
@@ -560,7 +577,7 @@ workspace_repair_model_server() {
   local args=(--model "$model" --tools --no-mtp)
   [[ "$check_only" == "1" ]] && args+=(--check)
   [[ "$auto_yes" == "1" ]] && args+=(--yes)
-  cmd_repair "${args[@]}"
+  SPARK_REPAIR_SKIP_OCR=1 cmd_repair "${args[@]}"
 }
 
 SPARK_WORKSPACE_RESTART_VLLM_DEFINITION=""
@@ -5062,6 +5079,8 @@ workspace_setup() {
       *) die "Unknown ws setup flag: $1" ;;
     esac
   done
+  ! is_ocr_ref "$requested_model" || die "Hermes needs a chat model; ${requested_model} is the OCR model" \
+    "Choose another --model. Clients reach the OCR through LiteLLM as vllm/${OCR_INSTANCE}."
   [[ -n "$vikunja_username" ]] && SPARK_WORKSPACE_VIKUNJA_USERNAME="$vikunja_username"
   [[ -n "$vikunja_email" ]] && SPARK_WORKSPACE_VIKUNJA_EMAIL="$vikunja_email"
   [[ -z "$vikunja_password" || -z "$vikunja_password_file" ]] || die "Use only one of --vikunja-password or --vikunja-password-file"
@@ -5193,7 +5212,7 @@ workspace_setup() {
     model="$existing_model"
     info "Hermes model: ${model} (configured)"
   elif [[ "$check_only" == "1" ]] && ! is_interactive; then
-    collect_downloaded_models
+    workspace_collect_chat_models
     if [[ ${#MODEL_LIST_MODELS[@]} -eq 0 ]]; then
       setup_fail "No downloaded models found for Hermes"
       model=""
