@@ -1427,6 +1427,8 @@ cmd_setup() {
   done
 
   [[ -z "$full_plugins" || "$full" == 1 ]] || die '--plugins requires --full'
+  ! is_ocr_ref "$full_model" || die "Hermes needs a chat model; ${full_model} is the OCR model" \
+    "spark setup installs the OCR by itself; choose a chat model with --model"
 
   SETUP_SKIPPED=()
   SETUP_FAILED=()
