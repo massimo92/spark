@@ -21,7 +21,7 @@ bundle_validate_runtime() {
       (.key | test("^[A-Z][A-Z0-9_]*$") and (test("(^|_)(TOKEN|PASSWORD|SECRET|KEY)($|_)") | not))
       and (.value | clean)))
     and ((.api // {}) | type == "object")
-    and ((.api.type // "chat") | . == "chat" or . == "systemone")
+    and ((.api.type // "chat") | . == "chat" or . == "systemone" or . == "ocr")
     and (if .runtime.command != null then
       .schema_version == 2
       and (.runtime.command | type == "array" and length > 0 and all(.[]; clean and length > 0))

@@ -373,6 +373,8 @@ bundle_prepare_run() {
   BUNDLE_LAUNCHER_JSON=$(jq -c '.runtime.command // []' "$manifest")
   [[ "$BUNDLE_API_KIND" != systemone || "$publish_main" != 1 ]] \
     || die "System One models cannot be the chat main model" "Launch without --main; use the /v1/systemone route."
+  [[ "$BUNDLE_API_KIND" != ocr || "$publish_main" != 1 ]] \
+    || die "OCR models cannot be the chat main model" "Launch without --main; clients use its own LiteLLM route."
   model=$(jq -r '.defaults.target_model.id' "$manifest")
   vllm_json=$(jq -c '.defaults.vllm_args' "$manifest")
 

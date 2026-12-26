@@ -1,9 +1,33 @@
+# The document OCR model that spark setup installs next to the chat model. The
+# instance name is the client contract: LiteLLM always serves it as vllm/ocr.
+OCR_INSTANCE="ocr"
+OCR_BUNDLE="paddleocr-vl"
+OCR_MODEL="PaddlePaddle/PaddleOCR-VL-1.8"
+
 # Model API contracts are independent of the inference engine. Old containers
-# have no API label and keep the OpenAI chat-completions contract.
+# have no API label and keep the OpenAI chat-completions contract. An ocr model
+# speaks that same contract but is never a chat model.
 model_api_kind() {
   local kind
   kind=$(docker inspect --format '{{index .Config.Labels "spark.api"}}' "$1" 2>/dev/null || true)
-  case "$kind" in systemone) printf 'systemone\n' ;; *) printf 'chat\n' ;; esac
+  case "$kind" in systemone|ocr) printf '%s\n' "$kind" ;; *) printf 'chat\n' ;; esac
+}
+
+# True when a reference names the OCR model, running or not: its instance, its
+# bundle, or its model id.
+is_ocr_ref() {
+  case "${1:-}" in "$OCR_INSTANCE"|"$OCR_BUNDLE"|"$OCR_MODEL") return 0 ;; *) return 1 ;; esac
+}
+
+# list_managed_containers without the OCR model: the rows a default (the only
+# running model, the model to repair) may pick from. Same columns.
+list_containers_except_ocr() {
+  local row rows=""
+  while IFS= read -r row; do
+    [[ -n "$row" ]] || continue
+    [[ "$(model_api_kind "${row%%$'\t'*}")" == ocr ]] || rows+="${row}"$'\n'
+  done < <(list_managed_containers)
+  [[ -z "$rows" ]] || printf '%s' "$rows"
 }
 
 model_api_path() {
