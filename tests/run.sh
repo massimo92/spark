@@ -6066,6 +6066,46 @@ test_workspace_setup_writes_compose_names() {
     [[ "$litellm_mode" == "600" ]]
 }
 
+test_workspace_model_choice_skips_ocr() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local tmp fake_bin only_ocr check picker list
+  tmp=$(mktemp -d); fake_bin="${tmp}/bin"; make_fake_bin "$fake_bin"
+  printf '{"enabled":true}\n' > "${tmp}/home/.config/spark/gateway.json"
+  make_cached_model "${tmp}/home" "PaddlePaddle/PaddleOCR-VL-1.8"
+  only_ocr=$(HOME="${tmp}/home" PATH="${fake_bin}:$PATH" FAKE_TAILSCALE_STATUS_EXIT=0 \
+    "$SPARK" ws setup --task-manager vikunja --check 2>&1 </dev/null || true)
+  # The OCR sorts before this chat model in the cache.
+  make_cached_model "${tmp}/home" "Zeta/Chat"
+  check=$(HOME="${tmp}/home" PATH="${fake_bin}:$PATH" FAKE_TAILSCALE_STATUS_EXIT=0 \
+    "$SPARK" ws setup --task-manager vikunja --check 2>&1 </dev/null || true)
+  picker=$(printf '1\n' | HOME="${tmp}/home" PATH="${fake_bin}:$PATH" SPARK_ASSUME_INTERACTIVE=1 \
+    FAKE_TAILSCALE_STATUS_EXIT=0 "$SPARK" ws setup --task-manager vikunja --check 2>&1 || true)
+  list=$(HOME="${tmp}/home" PATH="${fake_bin}:$PATH" "$SPARK" list 2>&1 || true)
+  rm -rf "$tmp"
+  [[ "$only_ocr" == *"No downloaded models found for Hermes"* ]] &&
+    [[ "$check" == *"Model candidate: Zeta/Chat"* ]] &&
+    [[ "$picker" == *"[1] Zeta/Chat"* && "$picker" == *"Model is not running: Zeta/Chat"* ]] &&
+    [[ "$picker" != *"PaddleOCR-VL"* ]] &&
+    [[ "$list" == *"PaddlePaddle/PaddleOCR-VL-1.8"* && "$list" == *"Zeta/Chat"* ]]
+}
+
+test_workspace_setup_rejects_ocr_model() {
+  local tmp fake_bin ref out status=0
+  tmp=$(mktemp -d); fake_bin="${tmp}/bin"; make_fake_bin "$fake_bin"
+  make_cached_model "${tmp}/home" "PaddlePaddle/PaddleOCR-VL-1.8"
+  for ref in ocr paddleocr-vl PaddlePaddle/PaddleOCR-VL-1.8; do
+    out=$(HOME="${tmp}/home" PATH="${fake_bin}:$PATH" FAKE_TAILSCALE_STATUS_EXIT=0 \
+      "$SPARK" ws setup --task-manager vikunja --yes --model "$ref" 2>&1 </dev/null) && status=1
+    [[ "$out" == *"Hermes needs a chat model; ${ref} is the OCR model"* ]] || status=1
+  done
+  out=$(HOME="${tmp}/home" PATH="${fake_bin}:$PATH" \
+    "$SPARK" ws setup --task-manager vikunja --yes --model ocr --remote user@host 2>&1 </dev/null) && status=1
+  [[ "$out" == *"ocr is the OCR model"* ]] || status=1
+  [[ ! -e "${tmp}/home/.config/spark/workspace" && ! -e "${tmp}/home/.config/spark/gateway.json" ]] || status=1
+  rm -rf "$tmp"
+  [[ "$status" == 0 ]]
+}
+
 test_workspace_setup_registers_dsh_on_first_run() (
   local tmp fake_bin fake_path output
   tmp=$(mktemp -d)
@@ -11906,6 +11946,8 @@ run_test "workspace setup rejects invalid Tailscale mode" test_workspace_setup_r
 run_test "workspace setup rejects invalid Docker image refs" test_workspace_setup_rejects_bad_image_ref
 run_test "workspace setup rejects multiline secrets" test_workspace_setup_rejects_multiline_secret
 run_test "workspace setup writes compose services without spark prefix" test_workspace_setup_writes_compose_names
+run_test "workspace model choice skips the OCR model" test_workspace_model_choice_skips_ocr
+run_test "workspace setup rejects the OCR model for Hermes" test_workspace_setup_rejects_ocr_model
 run_test "workspace setup registers and approves DSH unattended" test_workspace_setup_registers_dsh_on_first_run
 run_test "workspace setup fast-paths healthy workspace" test_workspace_setup_healthy_fast_path_no_mutation
 run_test "workspace setup repairs compose drift without Hermes onboard" test_workspace_setup_repairs_compose_drift_without_hermes_onboard

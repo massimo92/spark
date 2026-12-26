@@ -145,6 +145,33 @@ dsh_render_patch "$alias_visible" "$other_backend" none http://127.0.0.1:4000/v1
     any(.[]; .id == "agent-default-model" and .config.model == "main")' >/dev/null
 printf 'ok - DSH names Qwen and hides main only when its equivalent named route is available\n'
 
+# The OCR runs next to the chat model: LiteLLM serves its route, DSH ignores it.
+ocr_yaml=$(
+  list_managed_containers() {
+    printf 'ocr\tPaddlePaddle/PaddleOCR-VL-1.8\t8000\t1\t1\t0\tocr\tocr\n'
+    printf 'chat\tOrg/Chat\t8001\t1\t1\t0\tchat\tOrg/Chat\n'
+  }
+  docker() {
+    local api=chat
+    [[ "${*: -1}" != ocr ]] || api=ocr
+    jq -nc --arg api "$api" '{Cmd:["--max-model-len","16384"],Labels:{"spark.api":$api,"spark.is_multimodal":"true"}}'
+  }
+  gateway_load_config() { printf '%s\n' '{"providers":{"vllm":{"enabled":true}}}'; }
+  gateway_generate_litellm_yaml
+)
+ocr_info=$(awk '/- model_name:/ {name=$3} /model_info:/ {sub(/^ *model_info: /,""); print "{\"model_name\":" name ",\"model_info\":" $0 "}"}' <<<"$ocr_yaml" |
+  jq -sc '{data:.}')
+jq -e '[.data[] | {key:.model_name,value:.model_info.spark_api}] | from_entries == {"vllm/ocr":"ocr","vllm/Org/Chat":null}' \
+  <<<"$ocr_info" >/dev/null
+for plugins in none protocols; do
+  dsh_render_patch '{"data":[{"id":"vllm/ocr"},{"id":"vllm/Org/Chat"}]}' "$ocr_info" "$plugins" http://127.0.0.1:4000/v1 |
+    jq -e '[.[] | (.config, (.insert[]? | .config)) | .providers? // empty | .[].models[].id] == ["vllm/Org/Chat"] and
+      any(.[]; .id == "agent-default-model" and .config.model == "vllm/Org/Chat")' >/dev/null
+done
+dsh_render_patch '{"data":[{"id":"vllm/ocr"}]}' "$ocr_info" none http://127.0.0.1:4000/v1 |
+  jq -e 'any(.[]; .id == "llm-pi-ai" and .config.providers == {}) and all(.[]; .id != "agent-default-model")' >/dev/null
+printf 'ok - the OCR keeps its LiteLLM route but never enters the DSH catalogue or becomes its default\n'
+
 [[ "$(dsh_plugin_selection workflows,chart,chart)" == chart,workflows ]]
 if dsh_plugin_selection unknown; then exit 1; fi
 [[ "$(dsh_select_plugins '' 1)" == none ]]

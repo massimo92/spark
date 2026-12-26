@@ -160,6 +160,8 @@ gateway_vllm_model_info() {
          if length > 0 then {spark_reasoning_efforts:.} else {} end)
        else {} end)
     + (if ($detected | length) > 0 then $known * $detected else {} end)
+    # Clients can call the OCR route, but chat model pickers must skip it.
+    + (if .Labels["spark.api"] == "ocr" then {spark_api:"ocr"} else {} end)
     | with_entries(select(.value != null))
   ' 2>/dev/null | awk 'NF { print; found=1 } END { if (!found) print "{\"mode\":\"chat\"}" }'
 }

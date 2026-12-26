@@ -129,7 +129,7 @@ dsh_render_patch() {
     ($info.data | map(select(.model_name | type == "string") | {key:.model_name,value:(.model_info // {})}) |
       from_entries) as $catalog |
     [$visible.data[] | select((.id | type) == "string" and (.id | contains("*") | not)) |
-      .id as $id | $catalog[$id] as $model |
+      .id as $id | $catalog[$id] as $model | select($model.spark_api != "ocr") |
       ($model.mode | protocol) as $api |
       ([$model.spark_context_window, $model.max_input_tokens] | map(positive) | first) as $context |
       (if $id == "main" or ($id | startswith("vllm/") or startswith("ollama_chat/"))
