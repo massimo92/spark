@@ -6106,6 +6106,14 @@ test_workspace_setup_rejects_ocr_model() {
   [[ "$status" == 0 ]]
 }
 
+test_setup_full_rejects_ocr_model_before_installing() {
+  local tmp out rc=0
+  tmp=$(mktemp -d); make_fake_bin "$tmp/bin"
+  out=$(printf '1\n' | HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$SPARK" setup --full --yes --model ocr 2>&1) || rc=$?
+  rm -rf "$tmp"
+  [[ "$rc" == 1 && "$out" == *"ocr is the OCR model"* && "$out" != *"what do you want to set up"* ]]
+}
+
 test_workspace_setup_registers_dsh_on_first_run() (
   local tmp fake_bin fake_path output
   tmp=$(mktemp -d)
@@ -11948,6 +11956,7 @@ run_test "workspace setup rejects multiline secrets" test_workspace_setup_reject
 run_test "workspace setup writes compose services without spark prefix" test_workspace_setup_writes_compose_names
 run_test "workspace model choice skips the OCR model" test_workspace_model_choice_skips_ocr
 run_test "workspace setup rejects the OCR model for Hermes" test_workspace_setup_rejects_ocr_model
+run_test "setup --full rejects the OCR as Hermes model before installing" test_setup_full_rejects_ocr_model_before_installing
 run_test "workspace setup registers and approves DSH unattended" test_workspace_setup_registers_dsh_on_first_run
 run_test "workspace setup fast-paths healthy workspace" test_workspace_setup_healthy_fast_path_no_mutation
 run_test "workspace setup repairs compose drift without Hermes onboard" test_workspace_setup_repairs_compose_drift_without_hermes_onboard
