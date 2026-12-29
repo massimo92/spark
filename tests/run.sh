@@ -6093,6 +6093,35 @@ test_workspace_hermes_runtime_saves_the_model_context() {
   [[ "$out" == $'131072\nready' ]] || { printf '%s\n' "$out"; return 1; }
 }
 
+test_workspace_keeps_images_changed_in_compose() {
+  local tmp out image="docker.n8n.io/n8nio/n8n"
+  tmp=$(mktemp -d)
+  out=$(HOME="$tmp" bash -c '
+    source "$1"
+    workspace_task_manager() { printf "todoist\n"; }
+    record() { printf "%s %s\n" "$(workspace_read_env WORKSPACE_POSTGRES_IMAGE)" "$(workspace_read_env WORKSPACE_N8N_IMAGE)"; }
+    workspace_set_env_key HERMES_MODEL main
+    workspace_set_env_key WORKSPACE_POSTGRES_IMAGE postgres:17
+    workspace_set_env_key WORKSPACE_N8N_IMAGE "$2:2.30.8"
+    workspace_sync_compose_images; record
+    printf "services:\n  postgres:\n    image: postgres:17\n  n8n:\n    image: \"%s\"\n" "$2:3.6.8" > "$WORKSPACE_COMPOSE_FILE"
+    SPARK_WORKSPACE_READ_ONLY=1 workspace_sync_compose_images >/dev/null; record
+    workspace_sync_compose_images; record
+    workspace_sync_compose_images
+    workspace_compose_images_configured && printf "ready\n"
+    workspace_set_env_key WORKSPACE_N8N_IMAGE "$2:2.30.8"
+    workspace_write_files_todoist() { record; }
+    workspace_write_files >/dev/null; record
+    printf "services:\n  n8n:\n    image: \${N8N_IMAGE}\n" > "$WORKSPACE_COMPOSE_FILE"
+    workspace_sync_compose_images; record
+  ' _ "$SPARK" "$image")
+  rm -rf "$tmp"
+  [[ "$(printf '%s\n' "$out" | grep -c "^postgres:17 ${image}:2.30.8$")" == 2 ]] &&
+    [[ "$(printf '%s\n' "$out" | grep -c "^postgres:17 ${image}:3.6.8$")" == 3 ]] &&
+    [[ "$(printf '%s\n' "$out" | grep -c 'Saved the n8n image')" == 1 ]] &&
+    [[ "$out" != *"Saved the postgres image"* && "$out" == *$'\nready\n'* ]] || { printf '%s\n' "$out"; return 1; }
+}
+
 test_workspace_status_uses_tailscale_services_config() {
   local tmp fake_bin out calls
   tmp=$(mktemp -d); fake_bin="${tmp}/bin"; make_fake_bin "$fake_bin"
@@ -12780,6 +12809,7 @@ run_test "repair restarts model without tool calling" test_repair_restarts_model
 run_test "repair model requires expected tool parser" test_repair_model_tool_calling_requires_expected_parser
 run_test "workspace Hermes runtime uses supported config writes" test_workspace_hermes_runtime_uses_supported_config_writes
 run_test "Hermes runtime saves the context of the model" test_workspace_hermes_runtime_saves_the_model_context
+run_test "workspace keeps images changed in the Compose file" test_workspace_keeps_images_changed_in_compose
 run_test "workspace status uses Tailscale Services config" test_workspace_status_uses_tailscale_services_config
 run_test "workspace restores OpenShell Hermes container name" test_workspace_restores_openshell_hermes_name
 run_test "workspace setup --check does not write files" test_workspace_check_no_mutation
