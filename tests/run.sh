@@ -12091,10 +12091,11 @@ test_workspace_recreate_hermes_saves_before_removing_and_resumes() {
     nemohermes() { case "$*" in
       *destroy*) note "$*"; current_container=""; printf "{\"sandboxes\":{}}\n" > "$HOME/.nemoclaw/sandboxes.json" ;;
       onboard*) note onboard; return "$onboard_rc" ;;
+      *"--key sessions.auto_prune --value false") note "keep old chats" ;;
     esac; }
     workspace_restore_hermes_state() { note "restore ${1##*/}"; return "$restore_rc"; }
     workspace_set_env_key() { :; }
-    workspace_configure_hermes_web() { note web; }
+    workspace_configure_hermes_web() { note web; return 1; }
     step() { note "-"; if workspace_recreate_hermes >/dev/null 2>&1; then note "rc 0"; else note "rc 1"; fi; }
     step
     commit_rc=0; step
@@ -12111,8 +12112,8 @@ test_workspace_recreate_hermes_saves_before_removing_and_resumes() {
   rm -rf "$tmp"
   expected=$'-\ncommit openshell-hermes-1\nrc 1
 -\ncommit openshell-hermes-1\nhermes destroy --yes --cleanup-gateway\nonboard\nrc 1\ndatabase kept
--\nonboard\nrestore 2026-12-29T09-24-59-865Z\nrc 1
--\nrestore 2026-12-29T09-24-59-865Z\nweb\nrc 0\nfinished\nnew database
+-\nonboard\nkeep old chats\nrestore 2026-12-29T09-24-59-865Z\nrc 1
+-\nkeep old chats\nrestore 2026-12-29T09-24-59-865Z\nweb\nrc 0\nfinished\nnew database
 -\nrc 1'
   [[ "$out" == "$expected" ]] || { printf '%s\n' "$out"; return 1; }
 }
@@ -12140,6 +12141,72 @@ test_workspace_recreate_hermes_deletes_unlabeled_sandbox_by_id() {
     sandboxes="[]"; check
   ' _ "$SPARK")
   [[ "$out" == "deleted ok ok refused refused " ]] || { printf '%s\n' "$out"; return 1; }
+}
+
+test_workspace_finds_hermes_container_of_new_openshell() {
+  local out
+  out=$(bash -c '
+    source "$1"
+    docker() { printf "%s\n" "$names"; }
+    for names in openshell-default--hermes-a3a45115 openshell-hermes-267c2b30 workspace-hermes \
+      spark-hermes-dashboard-proxy; do
+      workspace_hermes_container_name || printf "none\n"
+    done
+  ' _ "$SPARK")
+  [[ "$out" == $'openshell-default--hermes-a3a45115\nopenshell-hermes-267c2b30\nworkspace-hermes\nnone' ]]
+}
+
+test_workspace_accepts_tailscale_services_hosted_here() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local out
+  out=$(bash -c '
+    source "$1"
+    json="{\"Self\":{\"CapMap\":{\"service-host\":[{\"svc:n8n\":[\"100.64.0.8\",\"fd7a::8\"],\"svc:hermes\":[\"100.64.0.9\"]}]}}}"
+    workspace_tailscale_status_json() { printf "%s\n" "$json"; }
+    workspace_task_manager_hosted() { return 1; }
+    printf "missing=[%s]\n" "$(workspace_tailscale_missing_services "$json")"
+    curl() { [[ "$*" == *"--resolve hermes.example.ts.net:443:100.64.0.9 "* && "$*" != *" -k"* ]]; }
+    workspace_http_ready https://hermes.example.ts.net/ && printf "hosted\n"
+    workspace_http_ready https://other.example.ts.net/ || printf "not hosted\n"
+    workspace_http_ready http://127.0.0.1:1/ || printf "local\n"
+  ' _ "$SPARK")
+  [[ "$out" == $'missing=[]\nhosted\nnot hosted\nlocal' ]] || { printf '%s\n' "$out"; return 1; }
+}
+
+test_workspace_start_keeps_urls_when_tailscale_check_fails() {
+  local tmp out
+  tmp=$(mktemp -d); mkdir -p "${tmp}/.config/spark/workspace"
+  printf '%s\n' HERMES_URL=https://hermes.example.ts.net N8N_URL=https://n8n.example.ts.net \
+    WORKSPACE_TAILSCALE_MODE=services > "${tmp}/.config/spark/workspace/secrets.env"
+  chmod 600 "${tmp}/.config/spark/workspace/secrets.env"
+  out=$(HOME="$tmp" SPARK_WORKSPACE_MODEL_SERVER_READY=1 bash -c '
+    source "$1"
+    workspace_configured() { :; }; workspace_migrate_runtime_config() { :; }
+    workspace_main_model() { printf "m\n"; }; workspace_compose() { :; }
+    workspace_task_manager() { printf "todoist\n"; }
+    workspace_start_hermes_gateway_proxy() { :; }; workspace_start_hermes_dashboard_proxy() { :; }
+    workspace_start_hermes_private_proxy() { :; }; dsh_workspace_start() { :; }
+    workspace_tailnet_suffix() { printf "example.ts.net\n"; }
+    workspace_tailscale_services_configured() { return 1; }
+    tailscale() { return 1; }
+    workspace_start >/dev/null 2>&1 && printf "started\n" || printf "failed\n"
+    grep -E "^(HERMES_URL|N8N_URL|WORKSPACE_TAILSCALE_MODE)=" "$WORKSPACE_ENV_FILE"
+  ' _ "$SPARK")
+  rm -rf "$tmp"
+  [[ "$out" == $'failed\nHERMES_URL=https://hermes.example.ts.net\nN8N_URL=https://n8n.example.ts.net\nWORKSPACE_TAILSCALE_MODE=services' ]] ||
+    { printf '%s\n' "$out"; return 1; }
+}
+
+test_workspace_detects_openshell_service_forwards() {
+  local out
+  out=$(bash -c '
+    source "$1"
+    openshell() { printf "No active forwards.\n"; }
+    pgrep() { [[ "openshell forward service hermes --target-port $port --target-host 127.0.0.1" =~ $2 || "$port" == both ]]; }
+    port=both; workspace_hermes_forwards_ready && printf "both "
+    port=18789; workspace_hermes_forwards_ready || printf "one"
+  ' _ "$SPARK")
+  [[ "$out" == "both one" ]]
 }
 
 test_workspace_restores_hermes_state_into_new_sandbox() {
@@ -12468,6 +12535,10 @@ run_test "workspace renews a stale OpenShell client certificate" test_workspace_
 run_test "Hermes recreation checks the backup first" test_workspace_recreate_hermes_checks_the_backup
 run_test "Hermes recreation saves before removing and resumes" test_workspace_recreate_hermes_saves_before_removing_and_resumes
 run_test "Hermes recreation deletes an unlabeled sandbox by its ID" test_workspace_recreate_hermes_deletes_unlabeled_sandbox_by_id
+run_test "workspace finds the Hermes container of new OpenShell releases" test_workspace_finds_hermes_container_of_new_openshell
+run_test "workspace accepts the Tailscale Services that it hosts" test_workspace_accepts_tailscale_services_hosted_here
+run_test "workspace start keeps its URLs when the Tailscale check fails" test_workspace_start_keeps_urls_when_tailscale_check_fails
+run_test "workspace detects OpenShell service forwards" test_workspace_detects_openshell_service_forwards
 run_test "Hermes state is restored into a new sandbox" test_workspace_restores_hermes_state_into_new_sandbox
 run_test "update rebuilds the sandbox only when another NemoHermes built it" test_update_rebuilds_sandbox_only_when_another_nemohermes_built_it
 run_test "update does not suggest NGC downgrade" test_update_does_not_suggest_ngc_downgrade

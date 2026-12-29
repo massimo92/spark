@@ -538,7 +538,8 @@ A new OpenShell release may be unable to start a sandbox that an older release
 created. `spark ws repair --recreate-hermes` then creates Hermes again: it checks
 the newest NemoHermes backup, saves the old container as the Docker image
 `spark-hermes-backup:<time>`, removes the sandbox, onboards a new one, and restores
-chats, memories, skills, and scheduled jobs. If a step fails, run it again. The
+chats, memories, skills, and scheduled jobs. It also turns off the Hermes setting
+that deletes chats idle for 90 days. If a step fails, run it again. The
 old OpenShell database stays in the workspace `backups` directory. The image and
 that directory can contain credentials, so do not share them.
 
