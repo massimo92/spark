@@ -11488,6 +11488,57 @@ test_hermes_keeps_the_web_search_chosen_by_the_user() {
   rm -rf "$tmp"
 }
 
+test_hermes_uses_the_tavily_key_of_openshell() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local out expected
+  out=$(bash -c '
+    source "$1"
+    fake_attached="" fake_env="" fake_stored=1 fake_restart=0 fake_web="{}"
+    exec 3>&1
+    workspace_reconcile_hermes_sandbox_policy() { :; }
+    workspace_configure_hermes_cli_toolsets() { :; }
+    workspace_install_hermes_ddg_plugin() { printf "duckduckgo\n" >&3; return 1; }
+    workspace_hermes_gateway_has_env() { [[ "$1" == TAVILY_API_KEY && -n "$fake_env" ]]; }
+    workspace_restart_hermes_sandbox() { printf "restart\n" >&3; [[ "$fake_restart" == 0 ]] && fake_env=1; }
+    openshell() {
+      case "$*" in
+        "provider list") [[ -z "$fake_stored" ]] || printf "spark-tavily  x  1\n" ;;
+        "sandbox provider list hermes") [[ -z "$fake_attached" ]] || printf "spark-tavily  x  1\n" ;;
+        "sandbox provider attach hermes spark-tavily") printf "attach\n" >&3; fake_attached=1 ;;
+      esac
+    }
+    nemohermes() {
+      case "$*" in
+        *"config get --format json") printf "%s\n" "$fake_web" ;;
+        *"config set"*"--key web."*) printf "%s\n" "${*: -3}" >&3 ;;
+      esac
+    }
+    try() { printf -- "- %s\n" "$1" >&3; workspace_configure_hermes_web >/dev/null 2>&1 || printf "failed\n" >&3; }
+    fake_restart=1; try "no restart"
+    fake_restart=0; fake_attached=""; try "new hermes"
+    fake_web="{\"web\":{\"backend\":\"ddgs\"}}"; try "again"
+    fake_web="{\"web\":{\"backend\":\"exa\"}}"; try "chosen"
+    fake_web="{}"; fake_stored=""; try "no key"
+  ' _ "$SPARK")
+  expected="- no restart
+attach
+restart
+failed
+- new hermes
+attach
+restart
+web.backend --value tavily
+web.search_backend --value tavily
+- again
+web.backend --value tavily
+web.search_backend --value tavily
+- chosen
+- no key
+duckduckgo
+failed"
+  [[ "$out" == "$expected" ]] || { diff <(printf '%s\n' "$expected") <(printf '%s\n' "$out"); return 1; }
+}
+
 test_hermes_web_provider_is_ddgs() {
   local tmp fake_bin calls policy wrong=0
   tmp=$(mktemp -d); fake_bin="${tmp}/bin"; make_fake_bin "$fake_bin"
@@ -12720,6 +12771,7 @@ run_test "workspace dashboard proxy rewrites Host on loopback" test_workspace_da
 run_test "Hermes context modes follow vLLM limit" test_hermes_context_modes_follow_vllm_limit
 run_test "Hermes web provider is DDG" test_hermes_web_provider_is_ddgs
 run_test "Hermes keeps the web search chosen by the user" test_hermes_keeps_the_web_search_chosen_by_the_user
+run_test "Hermes uses the Tavily key of OpenShell" test_hermes_uses_the_tavily_key_of_openshell
 run_test "Hermes session delete probe rolls back" test_hermes_session_delete_probe_is_rollback_safe
 run_test "workspace listener check allows OpenShell gateway bridge" test_workspace_listener_check_allows_only_openshell_gateway_bridge
 run_test "repair starts model with requested policy" test_repair_starts_model_with_requested_policy

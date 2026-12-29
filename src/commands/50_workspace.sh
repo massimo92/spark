@@ -3732,12 +3732,37 @@ workspace_hermes_web_ready() {
   workspace_hermes_ddg_search_ready
 }
 
+workspace_hermes_tavily_key_stored() {
+  openshell provider list 2>/dev/null | grep -Eq "^${WORKSPACE_HERMES_TAVILY_PROVIDER}[[:space:]]"
+}
+
+# OpenShell keeps the key outside Hermes, so a recreated Hermes can use it too.
+workspace_configure_hermes_tavily() {
+  openshell sandbox provider list hermes 2>/dev/null | grep -Eq "^${WORKSPACE_HERMES_TAVILY_PROVIDER}[[:space:]]" ||
+    openshell sandbox provider attach hermes "$WORKSPACE_HERMES_TAVILY_PROVIDER" >/dev/null 2>&1 || return 1
+  if ! workspace_hermes_gateway_has_env TAVILY_API_KEY; then
+    warn "Restarting Hermes so that it gets TAVILY_API_KEY"
+    workspace_restart_hermes_sandbox && workspace_hermes_gateway_has_env TAVILY_API_KEY || return 1
+  fi
+  # Last, because Spark does not change a web search that is already chosen.
+  workspace_configure_hermes_cli_toolsets &&
+    nemohermes hermes config set --config-accept-new-path --key web.backend --value tavily >/dev/null 2>&1 &&
+    nemohermes hermes config set --config-accept-new-path --key web.search_backend --value tavily >/dev/null 2>&1 &&
+    nemohermes hermes gateway restart --quiet >/dev/null 2>&1 &&
+    NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes connect --probe-only >/dev/null 2>&1 &&
+    info "Hermes searches the web with Tavily"
+}
+
 workspace_configure_hermes_web() {
   local current enabled disabled entries
   workspace_reconcile_hermes_sandbox_policy || return 1
   current=$(nemohermes hermes config get --format json 2>/dev/null) || return 1
   if workspace_hermes_web_chosen_by_user "$current"; then
     workspace_configure_hermes_cli_toolsets
+    return
+  fi
+  if workspace_hermes_tavily_key_stored; then
+    workspace_configure_hermes_tavily
     return
   fi
   workspace_install_hermes_ddg_plugin || return 1
