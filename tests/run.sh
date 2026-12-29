@@ -12081,9 +12081,10 @@ test_workspace_recreate_hermes_saves_before_removing_and_resumes() {
     workspace_hermes_sandbox_current() { [[ "$current_container" == new ]]; }
     workspace_refresh_openshell_client_cert() { :; }
     systemctl() { return 1; }
-    docker() { case "$1" in
-      inspect) printf "2026-12-29T09:25:15Z\n" ;;
-      commit) note "commit $2"; return "$commit_rc" ;;
+    docker() { case "$*" in
+      *sandbox-workspace*) printf "default\n" ;;
+      inspect*) printf "2026-12-29T09:25:15Z\n" ;;
+      commit*) note "commit $2"; return "$commit_rc" ;;
     esac; }
     nemohermes_export_workspace_env() { export NEMOCLAW_DASHBOARD_PORT=18789; }
     workspace_secure_nemoclaw_dirs() { :; }
@@ -12114,6 +12115,31 @@ test_workspace_recreate_hermes_saves_before_removing_and_resumes() {
 -\nrestore 2026-12-29T09-24-59-865Z\nweb\nrc 0\nfinished\nnew database
 -\nrc 1'
   [[ "$out" == "$expected" ]] || { printf '%s\n' "$out"; return 1; }
+}
+
+test_workspace_recreate_hermes_deletes_unlabeled_sandbox_by_id() {
+  local out
+  out=$(bash -c '
+    source "$1"
+    label="" sandboxes="[{\"name\":\"hermes\",\"id\":\"id-1\"}]" present=1
+    docker() {
+      [[ "$present" == 1 ]] || return 1
+      case "$*" in
+        *sandbox-workspace*) printf "%s\n" "$label" ;;
+        *sandbox-id*) printf "id-1\n" ;;
+      esac
+    }
+    openshell() { case "$2" in
+      list) printf "%s\n" "$sandboxes" ;;
+      delete) present=0; printf "deleted " ;;
+    esac; }
+    check() { workspace_delete_unlabeled_hermes_sandbox old && printf "ok " || printf "refused "; }
+    check
+    present=1 label=default; check
+    label="" sandboxes="[{\"name\":\"hermes\",\"id\":\"id-2\"}]"; check
+    sandboxes="[]"; check
+  ' _ "$SPARK")
+  [[ "$out" == "deleted ok ok refused refused " ]] || { printf '%s\n' "$out"; return 1; }
 }
 
 test_workspace_restores_hermes_state_into_new_sandbox() {
@@ -12441,6 +12467,7 @@ run_test "update starts Hermes before NemoHermes or stops" test_update_starts_he
 run_test "workspace renews a stale OpenShell client certificate" test_workspace_renews_openshell_client_certificate
 run_test "Hermes recreation checks the backup first" test_workspace_recreate_hermes_checks_the_backup
 run_test "Hermes recreation saves before removing and resumes" test_workspace_recreate_hermes_saves_before_removing_and_resumes
+run_test "Hermes recreation deletes an unlabeled sandbox by its ID" test_workspace_recreate_hermes_deletes_unlabeled_sandbox_by_id
 run_test "Hermes state is restored into a new sandbox" test_workspace_restores_hermes_state_into_new_sandbox
 run_test "update rebuilds the sandbox only when another NemoHermes built it" test_update_rebuilds_sandbox_only_when_another_nemohermes_built_it
 run_test "update does not suggest NGC downgrade" test_update_does_not_suggest_ngc_downgrade
