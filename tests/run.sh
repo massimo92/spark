@@ -582,7 +582,7 @@ case "$args" in
     exit "${FAKE_N8N_LOGIN_EXIT:-0}" ;;
   *:8642/health*) echo "${FAKE_HERMES_HEALTH:-{\"status\":\"ok\"}}"; exit "${FAKE_HERMES_LOCAL_API_EXIT:-0}" ;;
   *:8642/v1/models*) echo "${FAKE_HERMES_MODELS:-{\"data\":[{\"id\":\"hermes-agent\"}]}"; exit "${FAKE_HERMES_LOCAL_API_EXIT:-0}" ;;
-  *:18789/api/status*) echo "${FAKE_HERMES_STATUS_JSON:-{\"auth_required\":true\}}"; exit "${FAKE_HERMES_DASHBOARD_EXIT:-0}" ;;
+  *:18789/api/status*) signed='{"auth_required":true}'; echo "${FAKE_HERMES_STATUS_JSON:-$signed}"; exit "${FAKE_HERMES_DASHBOARD_EXIT:-0}" ;;
   *:18789/*) exit "${FAKE_HERMES_DASHBOARD_EXIT:-0}" ;;
   *:8801/v1/models*) [[ "${FAKE_OCR_STATE:-healthy}" == healthy ]] && exit 0; exit 7 ;;
   */v1/chat/completions*)
@@ -1087,7 +1087,9 @@ option() {
   done
 }
 config() {
-  cat "$state/config.json" 2>/dev/null || printf '%s\n' "${FAKE_HERMES_CONFIG_JSON:-{\"model\":{\"default\":\"main\",\"base_url\":\"https://inference.local/v1\"\},\"platform_toolsets\":{\"cli\":[\"audio\"]\}\}}"
+  # In a variable: bash 3.2 reads braces inside a default value in another way.
+  local standard='{"model":{"default":"main","base_url":"https://inference.local/v1"},"platform_toolsets":{"cli":["audio"]}}'
+  cat "$state/config.json" 2>/dev/null || printf '%s\n' "${FAKE_HERMES_CONFIG_JSON:-$standard}"
 }
 run_in_sandbox() {
   [[ -z "${FAKE_HERMES_EXEC_FILE:-}" ]] || printf '%s\n' "$*" >> "$FAKE_HERMES_EXEC_FILE"
@@ -6236,7 +6238,7 @@ test_workspace_setup_writes_compose_names() {
     SPARK_WORKSPACE_VIKUNJA_PASSWORD=secret123 SPARK_WORKSPACE_N8N_EMAIL=m@example.com \
     SPARK_WORKSPACE_N8N_PASSWORD=secret456 FAKE_TAILSCALE_STATUS_EXIT=0 \
     FAKE_TAILSCALE_FILE="${tmp}/tailscale.log" \
-    FAKE_HERMES_SANDBOXES= FAKE_HERMES_EXEC_FILE="${tmp}/exec.log" \
+    FAKE_HERMES_SANDBOXES='' FAKE_HERMES_EXEC_FILE="${tmp}/exec.log" \
     FAKE_OPENSHELL_FILE="${tmp}/openshell.log" \
     FAKE_OPENSHELL_PROVIDERS_V2=false FAKE_OPENSHELL_PROVIDER_EXISTS=0 \
     FAKE_OPENSHELL_PROVIDER_ATTACHED=0 \
@@ -6560,7 +6562,7 @@ test_workspace_setup_fails_when_hermes_onboard_fails() {
     SPARK_WORKSPACE_VIKUNJA_USERNAME=massimo SPARK_WORKSPACE_VIKUNJA_EMAIL=m@example.com \
     SPARK_WORKSPACE_VIKUNJA_PASSWORD=secret123 SPARK_WORKSPACE_N8N_EMAIL=m@example.com \
     SPARK_WORKSPACE_N8N_PASSWORD=secret456 FAKE_TAILSCALE_STATUS_EXIT=0 \
-    FAKE_HERMES_SANDBOXES= FAKE_HERMES_PHASE=Error \
+    FAKE_HERMES_SANDBOXES='' FAKE_HERMES_PHASE=Error \
     FAKE_MANAGED='spark-vllm-alpha\tOrg/Alpha\t8000\t1.0\t1.0\t0.0\n' \
     "$SPARK" ws setup --task-manager vikunja --yes --model Org/Alpha 2>&1)
   status=$?
