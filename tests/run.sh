@@ -1008,6 +1008,8 @@ Latest maintained version: 0.0.78
 Update available:         no}"
     fi
     exit "${FAKE_NEMOHERMES_UPDATE_CHECK_EXIT:-0}" ;;
+  *"update --help"*) echo "${FAKE_NEMOHERMES_UPDATE_HELP:-}" ;;
+  --version) echo "${FAKE_NEMOHERMES_VERSION:-}" ;;
   *"update --yes"*)
     [[ -n "${FAKE_NEMOHERMES_UPDATE_MARKER:-}" ]] && : > "$FAKE_NEMOHERMES_UPDATE_MARKER"
     exit "${FAKE_NEMOHERMES_UPDATE_EXIT:-0}" ;;
@@ -11879,6 +11881,87 @@ EOF
   [[ "$nemo_log" == *"COMPATIBLE_API_KEY=stored-compatible-key"* ]]
 }
 
+# Create a NemoClaw remote whose lkg tag is a commit from the given date, and an
+# installed clone whose only commit is from the other date.
+make_nemoclaw_clone() {
+  local dir="$1" home="$2" maintained_date="$3" installed_date="$4" spec path date
+  for spec in "${dir}/nemoclaw|${maintained_date}" "${home}/.nemoclaw/source|${installed_date}"; do
+    path="${spec%|*}"; date="${spec#*|}"
+    git init -q "$path"
+    GIT_AUTHOR_DATE="$date" GIT_COMMITTER_DATE="$date" git -C "$path" \
+      -c user.name=test -c user.email=test@example.com -c commit.gpgsign=false \
+      commit -q --allow-empty -m "$path"
+  done
+  git -C "${dir}/nemoclaw" tag lkg
+}
+
+make_nemohermes_workspace_env() {
+  mkdir -p "$1/.config/spark/workspace"
+  printf '%s\n' HERMES_MODEL=main HERMES_LITELLM_BASE_URL=https://external.example/v1 \
+    COMPATIBLE_API_KEY=stored-compatible-key > "$1/.config/spark/workspace/secrets.env"
+}
+
+test_update_detects_nemohermes_clone_older_than_maintained_release() {
+  local tmp fake_bin out newer unknown
+  local check=$'Current NemoHermes version: 0.1.0\nLatest maintained version: 0.0.148\nUpdate available:         no'
+  tmp=$(mktemp -d); fake_bin="${tmp}/bin"; make_fake_bin "$fake_bin"
+  make_nemoclaw_clone "$tmp" "${tmp}/home" 2026-12-14T00:00:00Z 2026-08-05T00:00:00Z
+  out=$(printf 'n\n' | HOME="${tmp}/home" PATH="${fake_bin}:$PATH" \
+    SPARK_NEMOCLAW_REPO_URL="file://${tmp}/nemoclaw" FAKE_NEMOHERMES_UPDATE_CHECK="$check" \
+    "$SPARK" update --nemohermes 2>&1)
+  # A release newer than the maintained tag is not an update.
+  rm -rf "${tmp}/nemoclaw" "${tmp}/home/.nemoclaw"
+  make_nemoclaw_clone "$tmp" "${tmp}/home" 2026-12-14T00:00:00Z 2026-12-22T00:00:00Z
+  newer=$(HOME="${tmp}/home" PATH="${fake_bin}:$PATH" \
+    SPARK_NEMOCLAW_REPO_URL="file://${tmp}/nemoclaw" FAKE_NEMOHERMES_UPDATE_CHECK="$check" \
+    "$SPARK" update --nemohermes </dev/null 2>&1)
+  # "unknown" contains "no": it must not count as up to date.
+  rm -rf "${tmp}/home/.nemoclaw"
+  unknown=$(HOME="${tmp}/home" PATH="${fake_bin}:$PATH" \
+    FAKE_NEMOHERMES_UPDATE_CHECK=$'Current NemoHermes version: 0.1.0\nLatest maintained version: unknown\nUpdate available:         unknown' \
+    "$SPARK" update --nemohermes </dev/null 2>&1)
+  rm -rf "$tmp"
+  [[ "$out" == *"NemoHermes: update available"* ]] &&
+    [[ "$newer" == *"NemoHermes is up to date"* ]] &&
+    [[ "$unknown" == *"Could not check latest NemoHermes version"* ]]
+}
+
+test_update_installs_nemohermes_before_rebuilding_sandbox() {
+  local tmp fake_bin calls
+  tmp=$(mktemp -d); fake_bin="${tmp}/bin"; make_fake_bin "$fake_bin"
+  make_nemohermes_workspace_env "${tmp}/home"
+  make_nemoclaw_clone "$tmp" "${tmp}/home" 2026-12-14T00:00:00Z 2026-08-05T00:00:00Z
+  printf '{"sandboxes":{"hermes":{"nemoclawVersion":"0.1.0"}}}\n' > "${tmp}/home/.nemoclaw/sandboxes.json"
+  printf 'y\n' | HOME="${tmp}/home" PATH="${fake_bin}:$PATH" \
+    SPARK_NEMOCLAW_REPO_URL="file://${tmp}/nemoclaw" FAKE_NEMOHERMES_FILE="${tmp}/nemohermes.log" \
+    FAKE_NEMOHERMES_UPDATE_CHECK=$'Current NemoHermes version: 0.1.0\nLatest maintained version: 0.0.148\nUpdate available:         no' \
+    FAKE_NEMOHERMES_UPDATE_HELP='[--check] [--fresh] [--allow-downgrade] [--yes|-y]' \
+    FAKE_NEMOHERMES_VERSION='nemohermes v0.0.148' \
+    "$SPARK" update --nemohermes >/dev/null 2>&1
+  calls=$(grep -E '^(update --yes|hermes rebuild)' "${tmp}/nemohermes.log" || true)
+  rm -rf "$tmp"
+  [[ "$calls" == $'update --yes --fresh --allow-downgrade\nhermes rebuild --yes' ]]
+}
+
+test_update_rebuilds_sandbox_only_when_another_nemohermes_built_it() {
+  local tmp fake_bin check calls current
+  check=$'Current NemoHermes version: 0.0.148\nLatest maintained version: 0.0.148\nUpdate available:         no'
+  tmp=$(mktemp -d); fake_bin="${tmp}/bin"; make_fake_bin "$fake_bin"
+  make_nemohermes_workspace_env "${tmp}/home"; mkdir -p "${tmp}/home/.nemoclaw"
+  printf '{"sandboxes":{"hermes":{"nemoclawVersion":"0.1.0"}}}\n' > "${tmp}/home/.nemoclaw/sandboxes.json"
+  printf 'y\n' | HOME="${tmp}/home" PATH="${fake_bin}:$PATH" FAKE_NEMOHERMES_FILE="${tmp}/nemohermes.log" \
+    FAKE_NEMOHERMES_UPDATE_CHECK="$check" FAKE_NEMOHERMES_VERSION='nemohermes v0.0.148' \
+    "$SPARK" update --nemohermes >/dev/null 2>&1
+  calls=$(grep -E '^(update --yes|hermes rebuild)' "${tmp}/nemohermes.log" || true)
+  printf '{"sandboxes":{"hermes":{"nemoclawVersion":"v0.0.148"}}}\n' > "${tmp}/home/.nemoclaw/sandboxes.json"
+  current=$(HOME="${tmp}/home" PATH="${fake_bin}:$PATH" \
+    FAKE_NEMOHERMES_UPDATE_CHECK="$check" FAKE_NEMOHERMES_VERSION='nemohermes v0.0.148' \
+    "$SPARK" update --nemohermes </dev/null 2>&1)
+  rm -rf "$tmp"
+  [[ "$calls" == "hermes rebuild --yes" ]] &&
+    [[ "$current" == *"NemoHermes is up to date"* ]]
+}
+
 test_update_does_not_suggest_ngc_downgrade() {
   local tmp fake_bin out current_tag
   tmp=$(mktemp -d); fake_bin="${tmp}/bin"; make_fake_bin "$fake_bin"
@@ -12149,6 +12232,9 @@ run_test "update solo alias checks only spark" test_update_solo_alias_checks_onl
 run_test "update does not suggest spark downgrade" test_update_does_not_suggest_spark_downgrade
 run_test "update NemoHermes failure explains rebuild env" test_update_nemohermes_failure_explains_rebuild_env
 run_test "update NemoHermes rebuild uses stored compatible key" test_update_nemohermes_rebuild_uses_stored_compatible_key
+run_test "update detects a NemoHermes clone older than the maintained release" test_update_detects_nemohermes_clone_older_than_maintained_release
+run_test "update installs NemoHermes before rebuilding the sandbox" test_update_installs_nemohermes_before_rebuilding_sandbox
+run_test "update rebuilds the sandbox only when another NemoHermes built it" test_update_rebuilds_sandbox_only_when_another_nemohermes_built_it
 run_test "update does not suggest NGC downgrade" test_update_does_not_suggest_ngc_downgrade
 run_test "models recommend suggests vLLM models" test_models_recommend_vllm
 run_test "uninstall --purge-models removes spark state" test_uninstall_purge_removes_state

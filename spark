@@ -105,6 +105,8 @@ WORKSPACE_SUPER_PRODUCTIVITY_ELECTRON_CONTAINER="workspace-super-productivity-el
 WORKSPACE_N8N_CONTAINER="workspace-n8n"
 WORKSPACE_N8N_HERMES_FOLDER_NAME="Hermes"
 WORKSPACE_HERMES_CONTAINER="workspace-hermes"
+NEMOCLAW_REPO_URL="${SPARK_NEMOCLAW_REPO_URL:-https://github.com/NVIDIA/NemoClaw.git}"
+NEMOCLAW_MAINTAINED_TAG="lkg"
 WORKSPACE_VIKUNJA_PORT=3456
 WORKSPACE_TASK_MANAGER_PORT=3456
 WORKSPACE_SUPER_PRODUCTIVITY_API_PORT=3877
@@ -12784,19 +12786,57 @@ workspace_hermes_cli_toolsets_ready() {
   done
 }
 
+# Compare the installed NemoClaw clone with the maintained release by commit date.
+# A clone without release tags reports the package.json version, which can be
+# higher than the maintained release even when its code is older.
+# Returns 0 when the maintained release is newer, 1 when it is not, 2 when unknown.
+workspace_nemohermes_clone_outdated() {
+  local clone="${HOME}/.nemoclaw/source" probe installed maintained
+  [[ -e "${clone}/.git" ]] && command -v git >/dev/null 2>&1 || return 2
+  installed=$(git -C "$clone" log -1 --format='%H %ct' 2>/dev/null) || return 2
+  probe=$(mktemp -d) || return 2
+  maintained=$(
+    git init -q --bare "$probe" 2>/dev/null &&
+      GIT_TERMINAL_PROMPT=0 git -C "$probe" fetch -q --depth 1 --filter=tree:0 \
+        "$NEMOCLAW_REPO_URL" "refs/tags/${NEMOCLAW_MAINTAINED_TAG}" 2>/dev/null &&
+      git -C "$probe" log -1 --format='%H %ct' FETCH_HEAD 2>/dev/null
+  ) || maintained=""
+  rm -rf "$probe"
+  [[ "$installed" =~ ^[0-9a-f]+\ [0-9]+$ && "$maintained" =~ ^[0-9a-f]+\ [0-9]+$ ]] || return 2
+  [[ "${installed% *}" != "${maintained% *}" ]] && (( ${maintained#* } > ${installed#* } ))
+}
+
+# Returns 0 when an update is available, 1 when there is none, 2 when unknown.
 workspace_nemohermes_update_available() {
-  local out
+  local out answer current latest clone_rc=0
   command -v nemohermes >/dev/null 2>&1 || return 1
   out=$(nemohermes update --check 2>/dev/null) || return 2
-  if [[ "$out" == *"Update available:"*"yes"* ]]; then
-    return 0
-  fi
-  [[ "$out" == *"Update available:"*"no"* ]] || return 2
-  return 1
+  answer=$(awk '/Update available:/ { print $NF; exit }' <<< "$out")
+  current=$(awk '/Current .* version:/ { print $NF; exit }' <<< "$out")
+  latest=$(awk '/Latest maintained version:/ { print $NF; exit }' <<< "$out")
+  [[ "$answer" != "yes" ]] || return 0
+  [[ "$answer" == "no" || "$answer" == "unknown" ]] || return 2
+  [[ "$answer" != "no" || "$current" != "$latest" ]] || return 1
+  # The versions differ, so NemoHermes compared numbers that may not be comparable.
+  workspace_nemohermes_clone_outdated || clone_rc=$?
+  [[ "$clone_rc" -ne 2 || "$answer" != "no" ]] || return 1
+  return "$clone_rc"
+}
+
+# Returns 0 when this NemoHermes version built the Hermes sandbox, 1 when another
+# version did, 2 when unknown.
+workspace_hermes_sandbox_current() {
+  local built current
+  built=$(jq -r '.sandboxes.hermes.nemoclawVersion // empty' \
+    "${HOME}/.nemoclaw/sandboxes.json" 2>/dev/null) || return 2
+  current=$(nemohermes --version 2>/dev/null | awk 'NR == 1 { print $NF }') || return 2
+  [[ -n "$built" && -n "$current" ]] || return 2
+  [[ "${built#v}" == "${current#v}" ]]
 }
 
 workspace_update_nemohermes_if_needed() {
-  local check_rc update_rc
+  local check_rc update_rc help flag log="${WORKSPACE_CONFIG_DIR}/nemohermes-update.log"
+  local -a flags=(--yes)
   command -v nemohermes >/dev/null 2>&1 || return 1
   if workspace_nemohermes_update_available; then
     :
@@ -12805,12 +12845,18 @@ workspace_update_nemohermes_if_needed() {
     [[ "$check_rc" -eq 1 ]] && return 0
     return 1
   fi
-  warn "Updating NemoHermes to the maintained release"
+  warn "Updating NemoHermes to the maintained release; this can take several minutes (log: ${log})"
+  # NemoHermes refuses to update when its own version check sees nothing newer.
+  help=$(nemohermes update --help 2>/dev/null || true)
+  for flag in --fresh --allow-downgrade; do
+    [[ "$help" != *"$flag"* ]] || flags+=("$flag")
+  done
+  mkdir -p "$WORKSPACE_CONFIG_DIR" && : > "$log" && chmod 600 "$log" || return 1
   if NEMOCLAW_AGENT=hermes \
     NEMOCLAW_NON_INTERACTIVE=1 \
     NEMOCLAW_YES=1 \
     NEMOCLAW_CONFIRM_LEGACY_MANAGED_RECREATE="${NEMOCLAW_CONFIRM_LEGACY_MANAGED_RECREATE:-[\"hermes\"]}" \
-    nemohermes update --yes >/dev/null 2>&1; then
+    nemohermes update "${flags[@]}" >"$log" 2>&1; then
     return 0
   else
     update_rc=$?
@@ -19051,7 +19097,9 @@ cmd_models() {
   esac
 }
 
-nemohermes_rebuild_with_workspace_env() {
+# Export the workspace inference settings that NemoHermes needs to recreate the
+# sandbox. Call it in a subshell: it exports the gateway key.
+nemohermes_export_workspace_env() {
   local compatible_api_key base_url model configured_model dashboard_port policy_tier chat_ui_url
 
   compatible_api_key="${COMPATIBLE_API_KEY:-}"
@@ -19102,7 +19150,19 @@ nemohermes_rebuild_with_workspace_env() {
   [[ -n "$model" ]] && env_args+=("NEMOCLAW_MODEL=${model}")
   [[ -n "$chat_ui_url" ]] && env_args+=("CHAT_UI_URL=${chat_ui_url}")
 
-  (export COMPATIBLE_API_KEY="$compatible_api_key"; env "${env_args[@]}" nemohermes hermes rebuild "$@")
+  export COMPATIBLE_API_KEY="$compatible_api_key" "${env_args[@]}"
+}
+
+nemohermes_rebuild_with_workspace_env() {
+  (nemohermes_export_workspace_env || exit 1; nemohermes hermes rebuild "$@")
+}
+
+# Update NemoHermes first: a rebuild uses the Hermes version that the installed
+# NemoHermes pins. Its installer normally rebuilds the sandbox too.
+nemohermes_update_with_workspace_env() {
+  (nemohermes_export_workspace_env || exit 1; workspace_update_nemohermes_if_needed) || return 1
+  hash -r
+  workspace_hermes_sandbox_current || nemohermes_rebuild_with_workspace_env --yes
 }
 
 docker_image_update_available() {
@@ -19174,7 +19234,7 @@ cmd_update() {
   local postgres_image="" task_image="" n8n_image="" sp_sync_image=""
   local task_current_version="" task_latest_version="" task_update_kind=""
   local task_services=()
-  local nemohermes_update=0 nemohermes_status="" nemohermes_update_line=""
+  local nemohermes_update=0 nemohermes_check_rc=0 nemohermes_sandbox_rc=0
   local update_count=0 workspace_images_updated=0
   local dsh_update=0 dsh_refresh=0 dsh_current="" dsh_latest="" dsh_plugins="" dsh_image="" dsh_target="" updated_spark_path=""
 
@@ -19331,11 +19391,11 @@ cmd_update() {
 
   if [[ "$selected_all" -eq 1 || "$selected_nemohermes" -eq 1 ]]; then
     if command -v nemohermes >/dev/null 2>&1; then
-      nemohermes_status=$(NEMOCLAW_SANDBOX_NAME=hermes nemohermes update --check 2>/dev/null || true)
-      nemohermes_update_line=$(printf '%s\n' "$nemohermes_status" | grep -i 'Update available:.*yes' | head -1 || true)
-      if [[ -n "$nemohermes_update_line" ]]; then
+      workspace_nemohermes_update_available || nemohermes_check_rc=$?
+      workspace_hermes_sandbox_current || nemohermes_sandbox_rc=$?
+      if [[ "$nemohermes_check_rc" -eq 0 || "$nemohermes_sandbox_rc" -eq 1 ]]; then
         nemohermes_update=1
-      elif [[ -n "$nemohermes_status" ]]; then
+      elif [[ "$nemohermes_check_rc" -eq 1 ]]; then
         info "NemoHermes is up to date"
       else
         warn "Could not check latest NemoHermes version"
@@ -19465,8 +19525,9 @@ cmd_update() {
   fi
 
   if [[ "$nemohermes_update" -eq 1 ]] && confirm "Update NemoHermes sandbox?"; then
-    if nemohermes_rebuild_with_workspace_env; then
+    if nemohermes_update_with_workspace_env; then
       info "NemoHermes sandbox updated"
+      info "Reapply the Spark settings for Hermes: spark ws repair"
     else
       err "Failed to update NemoHermes sandbox"
       warn "NemoHermes rebuild used workspace inference env; if this sandbox points to an external provider, export its provider key and rerun"

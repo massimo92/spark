@@ -534,6 +534,12 @@ If a broken sandbox cannot be backed up, repair stops rather than lose Hermes
 state. `--force-hermes-rebuild` is the explicit last resort; it can lose
 unrecoverable Hermes state, but still does not recreate n8n or its database.
 
+`spark update --nemohermes` installs the maintained NemoHermes release (the
+upstream `lkg` tag), which pins the Hermes version, and then rebuilds the sandbox
+if the installer did not. It compares commit dates when version numbers disagree,
+because an untagged NemoClaw clone can report a higher version with older code.
+Afterwards run `spark ws repair` to reapply Spark's Hermes settings.
+
 ## Recovery
 
 ```bash
