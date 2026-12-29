@@ -4018,6 +4018,24 @@ finally:
 PY
 }
 
+# NemoHermes refuses to remove a container without the OpenShell workspace label,
+# which older releases did not set. OpenShell owns that container, so let it
+# delete the sandbox, but only when both agree on the sandbox ID.
+workspace_delete_unlabeled_hermes_sandbox() {
+  local container="$1" workspace id attempt
+  workspace=$(docker inspect --format '{{index .Config.Labels "openshell.ai/sandbox-workspace"}}' "$container") || return 1
+  [[ -z "$workspace" ]] || return 0
+  id=$(docker inspect --format '{{index .Config.Labels "openshell.ai/sandbox-id"}}' "$container") || return 1
+  [[ -n "$id" ]] && openshell sandbox list -g nemoclaw -o json | jq -e --arg id "$id" \
+    'map(select(.name == "hermes") | .id) == [$id]' >/dev/null || return 1
+  openshell sandbox delete hermes -g nemoclaw || return 1
+  for ((attempt = 1; attempt <= 30; attempt++)); do
+    docker inspect "$container" >/dev/null 2>&1 || return 0
+    sleep 1
+  done
+  return 1
+}
+
 # Remove the old sandbox and the OpenShell database, whose provider records have
 # no workspace either. The database stays in the backup directory.
 workspace_remove_old_hermes() {
@@ -4026,7 +4044,8 @@ workspace_remove_old_hermes() {
   if [[ -n "$container" ]] || jq -e '.sandboxes.hermes' "${HOME}/.nemoclaw/sandboxes.json" >/dev/null 2>&1; then
     workspace_refresh_openshell_client_cert ||
       { err "Could not renew the OpenShell client certificate"; return 1; }
-    nemohermes hermes destroy --yes --cleanup-gateway >>"$log" 2>&1 ||
+    { [[ -z "$container" ]] || workspace_delete_unlabeled_hermes_sandbox "$container"; } >>"$log" 2>&1 &&
+      nemohermes hermes destroy --yes --cleanup-gateway >>"$log" 2>&1 ||
       { err "Could not remove the old Hermes sandbox (log: ${log})"; return 1; }
   fi
   [[ -f "$db" && ! -e "${dir}/openshell.db" ]] || return 0
