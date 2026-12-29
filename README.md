@@ -418,11 +418,9 @@ restricted OpenShell provider, and allows API access only to
 Todoist label `Hermes`; the skill preserves existing labels and adds `Hermes`
 whenever the agent creates or changes a task.
 
-Hermes searches the web with DuckDuckGo, which needs no account but can block a
-machine with a captcha. `spark ws web-search tavily` changes it to Tavily and
-asks for your API key; `spark ws web-search duckduckgo` goes back. The key stays
-in a `0600` file and OpenShell sends it only to `https://api.tavily.com`. The
-doctor does not search with Tavily, because each search uses your quota.
+Spark sets DuckDuckGo as the web search of Hermes. If you choose another one in
+Hermes, Spark keeps it. Hermes can also reach Tavily; other search services need
+their own OpenShell network rule. A recreated Hermes starts with DuckDuckGo again.
 
 OpenShell restricts each API bridge to Hermes. Spark also starts the Hermes model
 with at least 64K context, vLLM automatic tool calling, and the model-specific

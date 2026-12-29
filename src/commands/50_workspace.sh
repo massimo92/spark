@@ -1125,7 +1125,7 @@ HERMES_MODEL=$(workspace_litellm_model_name "$model")
 HERMES_LITELLM_BASE_URL=http://host.openshell.internal:${GATEWAY_PORT}/v1
 HERMES_CONTEXT_MODE=${hermes_context_mode}
 HERMES_CONTEXT_LENGTH=${hermes_context}
-HERMES_WEB_PROVIDER=$(workspace_hermes_web_provider)
+HERMES_WEB_PROVIDER=${WORKSPACE_HERMES_WEB_PROVIDER}
 HERMES_MAX_TOKENS=${WORKSPACE_HERMES_MAX_TOKENS_DEFAULT}
 HERMES_REASONING_EFFORT=${WORKSPACE_HERMES_REASONING_EFFORT_DEFAULT}
 HERMES_POLICY_TIER=restricted
@@ -1466,7 +1466,7 @@ HERMES_MODEL=$(workspace_litellm_model_name "$model")
 HERMES_LITELLM_BASE_URL=http://host.openshell.internal:${GATEWAY_PORT}/v1
 HERMES_CONTEXT_MODE=${hermes_context_mode}
 HERMES_CONTEXT_LENGTH=${hermes_context}
-HERMES_WEB_PROVIDER=$(workspace_hermes_web_provider)
+HERMES_WEB_PROVIDER=${WORKSPACE_HERMES_WEB_PROVIDER}
 HERMES_MAX_TOKENS=${WORKSPACE_HERMES_MAX_TOKENS_DEFAULT}
 HERMES_REASONING_EFFORT=${WORKSPACE_HERMES_REASONING_EFFORT_DEFAULT}
 HERMES_POLICY_TIER=restricted
@@ -1793,7 +1793,7 @@ HERMES_MODEL=$(workspace_litellm_model_name "$model")
 HERMES_LITELLM_BASE_URL=http://host.openshell.internal:${GATEWAY_PORT}/v1
 HERMES_CONTEXT_MODE=${hermes_context_mode}
 HERMES_CONTEXT_LENGTH=${hermes_context}
-HERMES_WEB_PROVIDER=$(workspace_hermes_web_provider)
+HERMES_WEB_PROVIDER=${WORKSPACE_HERMES_WEB_PROVIDER}
 HERMES_MAX_TOKENS=${WORKSPACE_HERMES_MAX_TOKENS_DEFAULT}
 HERMES_REASONING_EFFORT=${WORKSPACE_HERMES_REASONING_EFFORT_DEFAULT}
 HERMES_POLICY_TIER=restricted
@@ -3502,6 +3502,9 @@ workspace_hermes_sandbox_policy_ready() {
       any(.path == "/opt/hermes/.venv/bin/python*")) and
     ((.policy.network_policies["spark-hermes-ddg"].endpoints // []) |
       any(.host == "html.duckduckgo.com" and .port == 443 and .protocol == "rest")) and
+    ((.policy.network_policies["spark-tavily-api"].endpoints // []) |
+      any(.host == "api.tavily.com" and .port == 443 and .protocol == "rest" and
+        ([.rules[]?.allow.path] | contains(["/search", "/extract"])))) and
     ((.policy.network_policies["spark-hermes-pypi"].binaries // []) |
       any(.path == "/usr/local/bin/uv")) and
     ((.policy.network_policies["spark-hermes-pypi"].endpoints // []) |
@@ -3536,6 +3539,23 @@ workspace_reconcile_hermes_sandbox_policy() {
           rules: [
             {allow: {method: "POST", path: "/html/"}},
             {allow: {method: "POST", path: "/html/**"}}
+          ]
+        }]
+      }
+    | .network_policies["spark-tavily-api"] = {
+        name: "spark-tavily-api",
+        binaries: [
+          {path: "/usr/bin/python3*"},
+          {path: "/opt/hermes/.venv/bin/python*"}
+        ],
+        endpoints: [{
+          host: "api.tavily.com",
+          port: 443,
+          protocol: "rest",
+          enforcement: "enforce",
+          rules: [
+            {allow: {method: "POST", path: "/search"}},
+            {allow: {method: "POST", path: "/extract"}}
           ]
         }]
       }
@@ -3683,50 +3703,27 @@ workspace_hermes_web_plugin_ready() {
   [[ "$plugins" == *enabled*web-spark-ddgs* ]] || [[ "$plugins" == *web-spark-ddgs*enabled* ]]
 }
 
-# Tavily when the user gave Spark a key; DuckDuckGo needs none.
-workspace_hermes_web_provider() {
-  if [[ -s "$WORKSPACE_TAVILY_KEY_FILE" ]]; then printf 'tavily\n'; else printf 'ddgs\n'; fi
+# Hermes comes without a web search. Any other than the one that Spark sets is a
+# choice of the user, and Spark keeps it.
+workspace_hermes_web_chosen_by_user() {
+  jq -e '[.web.backend, .web.search_backend] | any((. // "ddgs") | . != "" and . != "ddgs")' \
+    <<< "$1" >/dev/null 2>&1
 }
 
 workspace_hermes_web_config_ready() {
-  local backend search provider
-  provider=$(workspace_hermes_web_provider)
+  local backend search
   backend=$(nemohermes hermes config get --key web.backend --format json 2>/dev/null || true)
   search=$(nemohermes hermes config get --key web.search_backend --format json 2>/dev/null || true)
-  [[ "$backend" == "\"${provider}\"" || "$backend" == "$provider" ]] &&
-    [[ "$search" == "\"${provider}\"" || "$search" == "$provider" ]]
-}
-
-workspace_hermes_tavily_search_ready() {
-  nemohermes hermes exec --no-tty --timeout 40 -- /opt/hermes/.venv/bin/python -c '
-import sys
-sys.path.insert(0, "/opt/hermes")
-from plugins.web.tavily.provider import TavilyWebSearchProvider
-result = TavilyWebSearchProvider().search("Spark web search readiness", 1)
-raise SystemExit(0 if result.get("success") and result["data"]["web"] else 1)
-  ' >/dev/null 2>&1
-}
-
-workspace_configure_hermes_tavily() {
-  local key
-  key=$(cat "$WORKSPACE_TAVILY_KEY_FILE" 2>/dev/null) || return 1
-  nemohermes hermes config set --config-accept-new-path --key web.backend --value tavily >/dev/null 2>&1 &&
-    nemohermes hermes config set --config-accept-new-path --key web.search_backend --value tavily >/dev/null 2>&1 &&
-    workspace_configure_hermes_cli_toolsets &&
-    workspace_connect_hermes_api "$WORKSPACE_HERMES_TAVILY_PROVIDER" TAVILY_API_KEY "$key" \
-      api.tavily.com 443 spark-tavily-api : "/opt/hermes/.venv/bin/python*" "/usr/bin/python3*" &&
-    nemohermes hermes gateway restart --quiet >/dev/null 2>&1 &&
-    NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes connect --probe-only >/dev/null 2>&1 &&
-    workspace_hermes_tavily_search_ready
+  [[ "$backend" == '"ddgs"' || "$backend" == "ddgs" ]] &&
+    [[ "$search" == '"ddgs"' || "$search" == "ddgs" ]]
 }
 
 workspace_hermes_web_ready() {
   command -v nemohermes >/dev/null 2>&1 || return 1
   workspace_hermes_sandbox_policy_ready || return 1
-  if [[ "$(workspace_hermes_web_provider)" == tavily ]]; then
-    # Every search uses the quota of the account, so this one checks only the setup.
-    workspace_hermes_cli_toolsets_ready && workspace_hermes_web_config_ready &&
-      workspace_hermes_gateway_has_env TAVILY_API_KEY
+  # No real search here: it could use a paid quota.
+  if workspace_hermes_web_chosen_by_user "$(nemohermes hermes config get --format json 2>/dev/null)"; then
+    workspace_hermes_cli_toolsets_ready
     return
   fi
   workspace_hermes_web_plugin_ready || return 1
@@ -3738,12 +3735,12 @@ workspace_hermes_web_ready() {
 workspace_configure_hermes_web() {
   local current enabled disabled entries
   workspace_reconcile_hermes_sandbox_policy || return 1
-  if [[ "$(workspace_hermes_web_provider)" == tavily ]]; then
-    workspace_configure_hermes_tavily
+  current=$(nemohermes hermes config get --format json 2>/dev/null) || return 1
+  if workspace_hermes_web_chosen_by_user "$current"; then
+    workspace_configure_hermes_cli_toolsets
     return
   fi
   workspace_install_hermes_ddg_plugin || return 1
-  current=$(nemohermes hermes config get --format json 2>/dev/null) || return 1
   enabled=$(printf '%s\n' "$current" | jq -c '((.plugins.enabled // []) + ["web-spark-ddgs"]) | unique') || return 1
   disabled=$(printf '%s\n' "$current" | jq -c '((.plugins.disabled // []) + ["web/ddgs"]) | unique') || return 1
   entries=$(printf '%s\n' "$current" | jq -c '(.plugins.entries // {}) + {"web-spark-ddgs": {"allow_tool_override": false}}') || return 1
@@ -4181,7 +4178,7 @@ workspace_recreate_hermes() {
     warn "Chats of the old dashboard are not imported; they stay in ${backup}/dashboard-home"
   workspace_set_env_key HERMES_ONBOARD_STATUS configured
   nemohermes hermes gateway restart --quiet >>"$log" 2>&1 || return 1
-  # The check needs a real answer; DuckDuckGo, for example, can block the machine
+  # The check needs a real answer from DuckDuckGo, which can block the machine
   # for a time. That must not stop the rest of the repair.
   workspace_configure_hermes_web || warn "Hermes web search does not work now; check it later with: spark ws doctor"
 }
@@ -4486,9 +4483,7 @@ workspace_hermes_vikunja_api_ready() {
 # OpenShell gives a stored token to a sandbox only when a provider profile names
 # the host that may receive it. Releases without profiles use the generic type.
 workspace_hermes_provider_type() {
-  local type="${1}-v1" key="$2" host="$3" port="$4" dir binaries
-  shift 4
-  binaries=$(printf '%s, ' "$@")
+  local type="${1}-v1" key="$2" host="$3" port="$4" dir
   if ! openshell provider profile export "$type" >/dev/null 2>&1; then
     dir=$(mktemp -d) || return 1
     cat > "${dir}/profile.yaml" <<EOF
@@ -4508,7 +4503,7 @@ endpoints:
     protocol: rest
     access: read-write
     enforcement: enforce
-binaries: [${binaries%, }]
+binaries: [/usr/bin/curl]
 inference_capable: false
 EOF
     openshell provider profile import --file "${dir}/profile.yaml" >/dev/null 2>&1 || type=generic
@@ -4517,18 +4512,14 @@ EOF
   printf '%s\n' "$type"
 }
 
-# Lets Hermes call one API: its token, its network rule, and its skill. The
-# programs that may use it can follow; the default is curl.
+# Lets Hermes call one API: its token, its network rule, and its skill.
 workspace_connect_hermes_api() {
   local provider="$1" key="$2" token="$3" host="$4" port="$5" rule="$6" install_skill="$7"
-  local type current attached=0 binary binary_args=()
-  shift 7
-  [[ $# -gt 0 ]] || set -- /usr/bin/curl
-  for binary in "$@"; do binary_args+=(--binary "$binary"); done
+  local type current attached=0
   workspace_openshell_providers_v2_enabled \
     || openshell settings set --global --key providers_v2_enabled --value true --yes >/dev/null 2>&1 \
     || return 1
-  type=$(workspace_hermes_provider_type "$provider" "$key" "$host" "$port" "$@") || return 1
+  type=$(workspace_hermes_provider_type "$provider" "$key" "$host" "$port") || return 1
   current=$(openshell provider list -o json 2>/dev/null |
     jq -r --arg name "$provider" '[.[]? | select(.name == $name) | .type][0] // empty') || return 1
   ! openshell sandbox provider list hermes 2>/dev/null | grep -Eq "^${provider}[[:space:]]" || attached=1
@@ -4551,7 +4542,7 @@ workspace_connect_hermes_api() {
     openshell sandbox provider attach hermes "$provider" >/dev/null 2>&1 || return 1
   openshell policy update hermes \
     --add-endpoint "${host}:${port}:read-write:rest:enforce" \
-    "${binary_args[@]}" --rule-name "$rule" --wait >/dev/null 2>&1 \
+    --binary /usr/bin/curl --rule-name "$rule" --wait >/dev/null 2>&1 \
     || return 1
   "$install_skill" || return 1
   # A gateway restart is not enough for a new token: the process that starts the
@@ -4561,54 +4552,6 @@ workspace_connect_hermes_api() {
     workspace_restart_hermes_sandbox || return 1
     workspace_hermes_gateway_has_env "$key" || warn "Hermes started without ${key}"
   fi
-}
-
-workspace_web_search() {
-  local choice="${1:-}" key="" previous=""
-  [[ $# -eq 1 ]] || choice=""
-  case "$choice" in
-    tavily|duckduckgo) ;;
-    help|--help|-h|"")
-      printf "Usage: spark ws web-search tavily|duckduckgo\n"
-      printf "  Choose the web search of Hermes. Tavily needs an API key: type it when\n"
-      printf "  asked, or send it through stdin. DuckDuckGo needs none.\n"
-      [[ -n "$choice" ]]; return ;;
-    *) die "Unknown web search: $choice" "Choose tavily or duckduckgo" ;;
-  esac
-  workspace_require_config
-  workspace_hermes_running || die "Hermes is not running" "Run: spark ws start"
-  previous=$(cat "$WORKSPACE_TAVILY_KEY_FILE" 2>/dev/null || true)
-  if [[ "$choice" == tavily ]]; then
-    if [[ -t 0 ]]; then
-      printf "  Tavily API key: "; IFS= read -rs key || true; printf "\n"
-    else
-      IFS= read -r key || true
-    fi
-    [[ "$key" =~ ^tvly-[A-Za-z0-9_-]{8,}$ ]] || die "That is not a Tavily API key" "Keys start with tvly-"
-    printf '%s\n' "$key" | (umask 077; workspace_install_file "$WORKSPACE_TAVILY_KEY_FILE" 600)
-  else
-    rm -f "$WORKSPACE_TAVILY_KEY_FILE"
-    if openshell provider list 2>/dev/null | grep -Eq "^${WORKSPACE_HERMES_TAVILY_PROVIDER}[[:space:]]"; then
-      openshell sandbox provider detach hermes "$WORKSPACE_HERMES_TAVILY_PROVIDER" >/dev/null 2>&1 || true
-      openshell provider delete "$WORKSPACE_HERMES_TAVILY_PROVIDER" >/dev/null 2>&1 ||
-        warn "Could not delete the Tavily key from OpenShell"
-    fi
-  fi
-  if workspace_configure_hermes_web; then
-    info "Hermes searches the web with ${choice}"
-    return 0
-  fi
-  if [[ "$choice" == tavily ]]; then
-    if [[ -n "$previous" ]]; then
-      printf '%s\n' "$previous" | (umask 077; workspace_install_file "$WORKSPACE_TAVILY_KEY_FILE" 600)
-    else
-      rm -f "$WORKSPACE_TAVILY_KEY_FILE"
-    fi
-    err "Tavily did not answer; the key was not saved. Go back with: spark ws repair"
-  else
-    err "DuckDuckGo did not answer; it can block a machine for a time"
-  fi
-  return 1
 }
 
 workspace_restart_hermes_sandbox() {
@@ -6379,6 +6322,7 @@ workspace_repair() {
     err "Could not reconcile Hermes $(workspace_task_manager_label "$task_manager") access"
     return 1
   }
+  workspace_reconcile_hermes_sandbox_policy || warn "Could not update the network rules of Hermes"
   cmd_workspace_doctor --verbose
 }
 
@@ -8747,7 +8691,6 @@ cmd_workspace_help() {
     restart     Stop and start the configured workspace runtime
     repair      Repair reboot/runtime drift without deleting workspace data
     recover     Reset a Vikunja human or n8n owner password
-    web-search  Choose the web search of Hermes: tavily or duckduckgo
     status      Show operational workspace state
     containers  Show raw workspace container state
     logs        Follow task-manager, SuperSync/Electron, n8n, Postgres, Hermes, or gateway logs
@@ -8793,7 +8736,6 @@ cmd_workspace() {
     restart) workspace_restart "$@" ;;
     repair) workspace_repair "$@" ;;
     recover) workspace_recover "$@" ;;
-    web-search) workspace_web_search "$@" ;;
     status) cmd_workspace_status "$@" ;;
     containers) cmd_workspace_containers "$@" ;;
     logs)   cmd_workspace_logs "$@" ;;
