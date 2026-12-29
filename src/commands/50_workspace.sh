@@ -5,12 +5,6 @@ WORKSPACE_TASK_MANAGER_SERVICE="${WORKSPACE_TASK_MANAGER_SERVICE:-tasks}"
 WORKSPACE_HERMES_VIKUNJA_API_URL="${WORKSPACE_HERMES_VIKUNJA_API_URL:-http://host.openshell.internal:3456/api/v1}"
 WORKSPACE_HERMES_SUPER_PRODUCTIVITY_API_URL="${WORKSPACE_HERMES_SUPER_PRODUCTIVITY_API_URL:-http://host.openshell.internal:3877}"
 
-workspace_hermes_stop_timeout() {
-  local timeout="${SPARK_WORKSPACE_HERMES_STOP_TIMEOUT:-60}"
-  [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || timeout=60
-  printf '%s\n' "$timeout"
-}
-
 workspace_task_manager_valid() {
   case "${1:-}" in
     vikunja|super-productivity|todoist) return 0 ;;
@@ -4401,7 +4395,16 @@ curl -fsS --max-time 10 -X POST "$VIKUNJA_API_URL/tasks/$TASK_ID" \
 Read before writing. Ask before destructive deletion unless the user explicitly
 requested it. Attribute all API activity to `bot-hermes`.
 EOF
-  nemohermes hermes skill install "$skill_dir" >/dev/null 2>&1
+  workspace_install_hermes_skill "$skill_dir"
+}
+
+# NemoHermes does not replace an installed skill, so remove an old one first.
+workspace_install_hermes_skill() {
+  local dir="$1" name="${1##*/}"
+  nemohermes hermes exec --no-tty --timeout 20 -- cat "/sandbox/.hermes/skills/${name}/SKILL.md" 2>/dev/null |
+    cmp -s - "${dir}/SKILL.md" && return 0
+  nemohermes hermes skill remove "$name" >/dev/null 2>&1 || true
+  nemohermes hermes skill install "$dir" >/dev/null 2>&1
 }
 
 workspace_hermes_vikunja_api_ready() {
@@ -4481,13 +4484,30 @@ workspace_connect_hermes_api() {
     --binary /usr/bin/curl --rule-name "$rule" --wait >/dev/null 2>&1 \
     || return 1
   "$install_skill" || return 1
-  [[ "$attached" == "1" ]] || workspace_restart_hermes_sandbox
+  # A gateway restart is not enough for a new token: the process that starts the
+  # gateway keeps the environment that the sandbox had when it started.
+  if ! workspace_hermes_gateway_has_env "$key"; then
+    warn "Restarting Hermes so that it gets ${key}"
+    workspace_restart_hermes_sandbox || return 1
+    workspace_hermes_gateway_has_env "$key" || warn "Hermes started without ${key}"
+  fi
 }
 
-# A gateway restart is not enough for a new token: the process that starts the
-# gateway keeps the environment that the sandbox had when it started.
 workspace_restart_hermes_sandbox() {
   workspace_pause_hermes_private_proxy && workspace_start_hermes_private_proxy
+}
+
+# "nemohermes exec" cannot read the environment of other processes.
+workspace_hermes_gateway_has_env() {
+  local container
+  container=$(workspace_hermes_running_container_name) || return 1
+  docker exec "$container" sh -c '
+    for dir in /proc/[0-9]*; do
+      tr "\0" " " < "$dir/cmdline" | grep -q "hermes.* [g]ateway run" || continue
+      tr "\0" "\n" < "$dir/environ" | grep -q "^$1=" && exit 0
+    done
+    exit 1
+  ' spark-env "$1" >/dev/null 2>&1
 }
 
 workspace_setup_hermes_vikunja_access() {
@@ -4582,7 +4602,7 @@ Read before writing. Ask before destructive deletion unless the user explicitly
 requested it. The API has no token because it is restricted to localhost and
 Hermes' enforced OpenShell endpoint policy.
 EOF
-  nemohermes hermes skill install "$skill_dir" >/dev/null 2>&1
+  workspace_install_hermes_skill "$skill_dir"
 }
 
 workspace_hermes_super_productivity_api_ready() {
@@ -4687,7 +4707,7 @@ curl -fsS --max-time 15 -X POST "$TODOIST_API_URL/tasks/$TASK_ID/close" -H "$AUT
 
 Read before writing. Ask before irreversible deletion unless explicitly requested. Todoist activity is attributed to the token owner and marked with `Hermes`.
 EOF
-  nemohermes hermes skill install "$skill_dir" >/dev/null 2>&1
+  workspace_install_hermes_skill "$skill_dir"
 }
 
 workspace_hermes_todoist_access_ready() {
@@ -7935,16 +7955,7 @@ workspace_start_hermes_private_proxy() {
 }
 
 workspace_pause_hermes_private_proxy() {
-  local container timeout
   command -v nemohermes >/dev/null 2>&1 || return 1
-  container=$(workspace_hermes_running_container_name 2>/dev/null || true)
-  if [[ -n "$container" ]]; then
-    timeout=$(workspace_hermes_stop_timeout)
-    docker update --stop-timeout "$timeout" "$container" >/dev/null 2>&1 || {
-      err "Could not configure Hermes stop timeout (${timeout}s)"
-      return 1
-    }
-  fi
   NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes stop >/dev/null 2>&1
 }
 
