@@ -140,6 +140,46 @@ nemohermes_rebuild_with_workspace_env() {
   (nemohermes_export_workspace_env || exit 1; nemohermes hermes rebuild)
 }
 
+docker_image_update_available() {
+  local image="$1" local_digests remote_output remote_digest
+  command -v docker >/dev/null 2>&1 || return 2
+  local_digests=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" 2>/dev/null) || return 0
+  [[ -n "$local_digests" ]] || return 0
+  remote_output=$(docker buildx imagetools inspect "$image" 2>/dev/null) || return 2
+  remote_digest=$(printf '%s\n' "$remote_output" | awk '$1 == "Digest:" { print $2; exit }')
+  if [[ -z "$remote_digest" && "$remote_output" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    remote_digest="$remote_output"
+  fi
+  [[ "$remote_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 2
+  printf '%s\n' "$local_digests" | grep -Fq "@${remote_digest}" && return 1
+  return 0
+}
+
+super_productivity_latest_version() {
+  command -v curl >/dev/null 2>&1 || return 1
+  curl -fsSL --max-time 8 \
+    https://api.github.com/repos/super-productivity/super-productivity/releases/latest 2>/dev/null \
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    | head -1
+}
+
+workspace_update_super_productivity_release() {
+  local version="$1" tag model human_user human_email n8n_email
+  tag="${version#v}"
+  model=$(workspace_main_model 2>/dev/null || true)
+  human_user=$(workspace_read_env N8N_OWNER_FIRST_NAME 2>/dev/null || true)
+  human_email=$(workspace_read_env SUPER_PRODUCTIVITY_USER_EMAIL 2>/dev/null || true)
+  n8n_email=$(workspace_read_env N8N_BASIC_AUTH_USER 2>/dev/null || true)
+  [[ -n "$version" && -n "$model" && -n "$human_user" && -n "$human_email" && -n "$n8n_email" ]] || return 1
+  SPARK_WORKSPACE_SUPER_PRODUCTIVITY_VERSION="$version" \
+  SPARK_WORKSPACE_SUPERSYNC_IMAGE="spark/supersync:${tag}" \
+  SPARK_WORKSPACE_SUPER_PRODUCTIVITY_ELECTRON_IMAGE="spark/super-productivity-electron:${tag}" \
+  SPARK_WORKSPACE_VIKUNJA_USERNAME="$human_user" \
+  SPARK_WORKSPACE_VIKUNJA_EMAIL="$human_email" \
+  SPARK_WORKSPACE_N8N_EMAIL="$n8n_email" \
+    workspace_setup --yes --task-manager super-productivity --model "$model"
+}
+
 cmd_update_help() {
   cat <<'EOF'
 Usage: spark update [targets]

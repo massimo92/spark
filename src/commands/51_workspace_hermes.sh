@@ -67,6 +67,28 @@ workspace_hermes_exec() {
 
 # --- OpenShell ---------------------------------------------------------------
 
+# An OpenShell upgrade can renew the gateway CA. The client certificate that the
+# CLI registered for the gateway is a copy, so register the gateway again.
+workspace_refresh_openshell_client_cert() {
+  local tls="${XDG_STATE_HOME:-${HOME}/.local/state}/nemoclaw/openshell-docker-gateway/tls"
+  local registered="${XDG_CONFIG_HOME:-${HOME}/.config}/openshell/gateways/nemoclaw" endpoint saved
+  [[ -f "${tls}/ca.crt" && -f "${registered}/mtls/ca.crt" ]] || return 0
+  cmp -s "${tls}/ca.crt" "${registered}/mtls/ca.crt" && return 0
+  endpoint=$(jq -r '.gateway_endpoint // empty' "${registered}/metadata.json" 2>/dev/null) || return 1
+  [[ "$endpoint" == https://127.0.0.1:* ]] || return 1
+  warn "Renewing the OpenShell client certificate"
+  saved=$(mktemp -d) && cp -Rp "$registered" "${saved}/nemoclaw" || return 1
+  if openshell gateway remove nemoclaw >/dev/null 2>&1 &&
+    OPENSHELL_LOCAL_TLS_DIR="$tls" openshell gateway add "$endpoint" --local --name nemoclaw >/dev/null 2>&1 &&
+    cmp -s "${tls}/ca.crt" "${registered}/mtls/ca.crt"; then
+    rm -rf "$saved"
+    return 0
+  fi
+  [[ -d "$registered" ]] || cp -Rp "${saved}/nemoclaw" "$registered"
+  rm -rf "$saved"
+  return 1
+}
+
 workspace_openshell_ready() {
   command -v openshell >/dev/null 2>&1 && openshell sandbox list -o json >/dev/null 2>&1
 }
@@ -75,6 +97,7 @@ workspace_openshell_ready() {
 # own installer, which adds a user service and registers the local gateway.
 workspace_ensure_openshell() {
   local installer
+  workspace_refresh_openshell_client_cert || warn "Could not renew the OpenShell client certificate"
   workspace_openshell_ready && return 0
   if command -v openshell >/dev/null 2>&1; then
     systemctl --user start nemoclaw-openshell-gateway.service >/dev/null 2>&1 ||
@@ -816,6 +839,7 @@ workspace_hermes_wait_ready() {
 # Start the sandbox and its ports. Keeps the old name: callers only want Hermes up.
 workspace_start_hermes_private_proxy() {
   local phase
+  workspace_refresh_openshell_client_cert || warn "Could not renew the OpenShell client certificate"
   if workspace_hermes_legacy; then
     workspace_legacy_hermes_start
     return
@@ -1036,6 +1060,7 @@ workspace_hermes_create_with_home() {
 # previous image gets the data back.
 workspace_hermes_recreate() {
   local image old_image container saved
+  workspace_refresh_openshell_client_cert || warn "Could not renew the OpenShell client certificate"
   workspace_hermes_build_image || return 1
   image=$(workspace_hermes_image_tag) || return 1
   container=$(workspace_hermes_container_name) || return 1

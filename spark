@@ -115,6 +115,7 @@ WORKSPACE_HERMES_LOCAL_PORT="${SPARK_WORKSPACE_HERMES_API_PORT:-8642}"
 WORKSPACE_HERMES_SANDBOX="${SPARK_WORKSPACE_HERMES_SANDBOX:-hermes-spark}"
 WORKSPACE_HERMES_LEGACY_SANDBOX="${SPARK_WORKSPACE_HERMES_LEGACY_SANDBOX:-hermes}"
 # The Hermes release that Spark runs, by the digest of its official image.
+WORKSPACE_HERMES_WEB_PROVIDER="ddgs"
 WORKSPACE_HERMES_RELEASE="v1.1.2"
 WORKSPACE_HERMES_BASE_IMAGE="nousresearch/hermes-agent@sha256:9f8dd7b15c93167a77a9fc0b72eca822d1ff35c322f5cdd0381c3bb18ca3d312"
 WORKSPACE_HERMES_INFERENCE_PROVIDER="spark-litellm"
@@ -16745,6 +16746,28 @@ workspace_hermes_exec() {
 
 # --- OpenShell ---------------------------------------------------------------
 
+# An OpenShell upgrade can renew the gateway CA. The client certificate that the
+# CLI registered for the gateway is a copy, so register the gateway again.
+workspace_refresh_openshell_client_cert() {
+  local tls="${XDG_STATE_HOME:-${HOME}/.local/state}/nemoclaw/openshell-docker-gateway/tls"
+  local registered="${XDG_CONFIG_HOME:-${HOME}/.config}/openshell/gateways/nemoclaw" endpoint saved
+  [[ -f "${tls}/ca.crt" && -f "${registered}/mtls/ca.crt" ]] || return 0
+  cmp -s "${tls}/ca.crt" "${registered}/mtls/ca.crt" && return 0
+  endpoint=$(jq -r '.gateway_endpoint // empty' "${registered}/metadata.json" 2>/dev/null) || return 1
+  [[ "$endpoint" == https://127.0.0.1:* ]] || return 1
+  warn "Renewing the OpenShell client certificate"
+  saved=$(mktemp -d) && cp -Rp "$registered" "${saved}/nemoclaw" || return 1
+  if openshell gateway remove nemoclaw >/dev/null 2>&1 &&
+    OPENSHELL_LOCAL_TLS_DIR="$tls" openshell gateway add "$endpoint" --local --name nemoclaw >/dev/null 2>&1 &&
+    cmp -s "${tls}/ca.crt" "${registered}/mtls/ca.crt"; then
+    rm -rf "$saved"
+    return 0
+  fi
+  [[ -d "$registered" ]] || cp -Rp "${saved}/nemoclaw" "$registered"
+  rm -rf "$saved"
+  return 1
+}
+
 workspace_openshell_ready() {
   command -v openshell >/dev/null 2>&1 && openshell sandbox list -o json >/dev/null 2>&1
 }
@@ -16753,6 +16776,7 @@ workspace_openshell_ready() {
 # own installer, which adds a user service and registers the local gateway.
 workspace_ensure_openshell() {
   local installer
+  workspace_refresh_openshell_client_cert || warn "Could not renew the OpenShell client certificate"
   workspace_openshell_ready && return 0
   if command -v openshell >/dev/null 2>&1; then
     systemctl --user start nemoclaw-openshell-gateway.service >/dev/null 2>&1 ||
@@ -17494,6 +17518,7 @@ workspace_hermes_wait_ready() {
 # Start the sandbox and its ports. Keeps the old name: callers only want Hermes up.
 workspace_start_hermes_private_proxy() {
   local phase
+  workspace_refresh_openshell_client_cert || warn "Could not renew the OpenShell client certificate"
   if workspace_hermes_legacy; then
     workspace_legacy_hermes_start
     return
@@ -17714,6 +17739,7 @@ workspace_hermes_create_with_home() {
 # previous image gets the data back.
 workspace_hermes_recreate() {
   local image old_image container saved
+  workspace_refresh_openshell_client_cert || warn "Could not renew the OpenShell client certificate"
   workspace_hermes_build_image || return 1
   image=$(workspace_hermes_image_tag) || return 1
   container=$(workspace_hermes_container_name) || return 1
@@ -18755,6 +18781,46 @@ nemohermes_export_workspace_env() {
 
 nemohermes_rebuild_with_workspace_env() {
   (nemohermes_export_workspace_env || exit 1; nemohermes hermes rebuild)
+}
+
+docker_image_update_available() {
+  local image="$1" local_digests remote_output remote_digest
+  command -v docker >/dev/null 2>&1 || return 2
+  local_digests=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" 2>/dev/null) || return 0
+  [[ -n "$local_digests" ]] || return 0
+  remote_output=$(docker buildx imagetools inspect "$image" 2>/dev/null) || return 2
+  remote_digest=$(printf '%s\n' "$remote_output" | awk '$1 == "Digest:" { print $2; exit }')
+  if [[ -z "$remote_digest" && "$remote_output" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    remote_digest="$remote_output"
+  fi
+  [[ "$remote_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 2
+  printf '%s\n' "$local_digests" | grep -Fq "@${remote_digest}" && return 1
+  return 0
+}
+
+super_productivity_latest_version() {
+  command -v curl >/dev/null 2>&1 || return 1
+  curl -fsSL --max-time 8 \
+    https://api.github.com/repos/super-productivity/super-productivity/releases/latest 2>/dev/null \
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    | head -1
+}
+
+workspace_update_super_productivity_release() {
+  local version="$1" tag model human_user human_email n8n_email
+  tag="${version#v}"
+  model=$(workspace_main_model 2>/dev/null || true)
+  human_user=$(workspace_read_env N8N_OWNER_FIRST_NAME 2>/dev/null || true)
+  human_email=$(workspace_read_env SUPER_PRODUCTIVITY_USER_EMAIL 2>/dev/null || true)
+  n8n_email=$(workspace_read_env N8N_BASIC_AUTH_USER 2>/dev/null || true)
+  [[ -n "$version" && -n "$model" && -n "$human_user" && -n "$human_email" && -n "$n8n_email" ]] || return 1
+  SPARK_WORKSPACE_SUPER_PRODUCTIVITY_VERSION="$version" \
+  SPARK_WORKSPACE_SUPERSYNC_IMAGE="spark/supersync:${tag}" \
+  SPARK_WORKSPACE_SUPER_PRODUCTIVITY_ELECTRON_IMAGE="spark/super-productivity-electron:${tag}" \
+  SPARK_WORKSPACE_VIKUNJA_USERNAME="$human_user" \
+  SPARK_WORKSPACE_VIKUNJA_EMAIL="$human_email" \
+  SPARK_WORKSPACE_N8N_EMAIL="$n8n_email" \
+    workspace_setup --yes --task-manager super-productivity --model "$model"
 }
 
 cmd_update_help() {
