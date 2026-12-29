@@ -534,9 +534,18 @@ If a broken sandbox cannot be backed up, repair stops rather than lose Hermes
 state. `--force-hermes-rebuild` is the explicit last resort; it can lose
 unrecoverable Hermes state, but still does not recreate n8n or its database.
 
+A new OpenShell release may be unable to start a sandbox that an older release
+created. `spark ws repair --recreate-hermes` then creates Hermes again: it checks
+the newest NemoHermes backup, saves the old container as the Docker image
+`spark-hermes-backup:<time>`, removes the sandbox, onboards a new one, and restores
+chats, memories, skills, and scheduled jobs. If a step fails, run it again. The
+old OpenShell database stays in the workspace `backups` directory. The image and
+that directory can contain credentials, so do not share them.
+
 `spark update --nemohermes` installs the maintained NemoHermes release (the
 upstream `lkg` tag), which pins the Hermes version, and then rebuilds the sandbox
-if the installer did not. It compares commit dates when version numbers disagree,
+if the installer did not. NemoHermes can only back up a running sandbox, so the
+command starts Hermes first and stops if it cannot. It compares commit dates when version numbers disagree,
 because an untagged NemoClaw clone can report a higher version with older code.
 Afterwards run `spark ws repair` to reapply Spark's Hermes settings.
 

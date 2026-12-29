@@ -121,6 +121,8 @@ WORKSPACE_HERMES_CONTEXT_MODE_DEFAULT="custom"
 WORKSPACE_HERMES_WEB_PROVIDER="ddgs"
 WORKSPACE_HERMES_DDGS_VERSION="9.15.0"
 WORKSPACE_HERMES_MAX_TOKENS_DEFAULT=512
+# NemoHermes stops the sandbox a few seconds after it finishes a backup.
+WORKSPACE_HERMES_RECREATE_MAX_GAP_SECONDS=120
 WORKSPACE_HERMES_REASONING_EFFORT_DEFAULT="none"
 WORKSPACE_HERMES_CLI_TOOLSETS_DEFAULT="terminal file web skills memory todo cronjob delegation"
 WORKSPACE_HERMES_CLI_TOOLSETS_DISABLED="browser code_execution vision video image_gen video_gen x_search tts context_engine session_search clarify homeassistant spotify yuanbao computer_use"
@@ -12876,6 +12878,7 @@ workspace_update_nemohermes_if_needed() {
     [[ "$check_rc" -eq 1 ]] && return 0
     return 1
   fi
+  workspace_start_hermes_for_update || return 1
   warn "Updating NemoHermes to the maintained release; this can take several minutes (log: ${log})"
   mkdir -p "$WORKSPACE_CONFIG_DIR" && : > "$log" && chmod 600 "$log" || return 1
   if NEMOCLAW_AGENT=hermes \
@@ -12891,12 +12894,277 @@ workspace_update_nemohermes_if_needed() {
     return "$update_rc"
   else
     check_rc=$?
-    if [[ "$check_rc" -eq 1 ]]; then
+    # The installer replaces the CLI before it backs up the sandbox, so for an
+    # existing sandbox the CLI version alone does not prove that it finished.
+    if [[ "$check_rc" -eq 1 ]] && { workspace_hermes_sandbox_current ||
+      ! jq -e '.sandboxes.hermes' "${HOME}/.nemoclaw/sandboxes.json" >/dev/null 2>&1; }; then
       warn "NemoHermes update reported an error, but the maintained release is installed"
       return 0
     fi
   fi
   return "$update_rc"
+}
+
+# An OpenShell upgrade can renew the gateway CA. The client certificate that the
+# CLI registered for the gateway is a copy, so register the gateway again.
+workspace_refresh_openshell_client_cert() {
+  local tls="${XDG_STATE_HOME:-${HOME}/.local/state}/nemoclaw/openshell-docker-gateway/tls"
+  local registered="${XDG_CONFIG_HOME:-${HOME}/.config}/openshell/gateways/nemoclaw" endpoint saved
+  [[ -f "${tls}/ca.crt" && -f "${registered}/mtls/ca.crt" ]] || return 0
+  cmp -s "${tls}/ca.crt" "${registered}/mtls/ca.crt" && return 0
+  endpoint=$(jq -r '.gateway_endpoint // empty' "${registered}/metadata.json" 2>/dev/null) || return 1
+  [[ "$endpoint" == https://127.0.0.1:* ]] || return 1
+  warn "Renewing the OpenShell client certificate"
+  saved=$(mktemp -d) && cp -Rp "$registered" "${saved}/nemoclaw" || return 1
+  if openshell gateway remove nemoclaw >/dev/null 2>&1 &&
+    OPENSHELL_LOCAL_TLS_DIR="$tls" openshell gateway add "$endpoint" --local --name nemoclaw >/dev/null 2>&1 &&
+    cmp -s "${tls}/ca.crt" "${registered}/mtls/ca.crt"; then
+    rm -rf "$saved"
+    return 0
+  fi
+  [[ -d "$registered" ]] || cp -Rp "${saved}/nemoclaw" "$registered"
+  rm -rf "$saved"
+  return 1
+}
+
+# NemoHermes backs up the sandbox over SSH before it upgrades OpenShell, so
+# Hermes must be running. Do not update NemoHermes when it cannot start.
+workspace_start_hermes_for_update() {
+  local container attempt attempts="${SPARK_WORKSPACE_HERMES_START_ATTEMPTS:-30}"
+  container=$(workspace_hermes_container_name 2>/dev/null || true)
+  [[ -n "$container" ]] || return 0
+  workspace_hermes_running_container_name >/dev/null && return 0
+  workspace_refresh_openshell_client_cert || warn "Could not renew the OpenShell client certificate"
+  warn "Starting Hermes so that NemoHermes can back it up"
+  NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes start >/dev/null 2>&1 || true
+  for ((attempt = 1; attempt <= attempts; attempt++)); do
+    workspace_hermes_running_container_name >/dev/null && return 0
+    sleep 1
+  done
+  err "Hermes is stopped and could not start, so it cannot be backed up; NemoHermes was not updated"
+  printf "    To create it again from its last backup, run:\n"
+  printf "    spark ws repair --recreate-hermes\n"
+  return 1
+}
+
+# Print the newest Hermes backup when it is complete, its databases are intact
+# and it holds the last state of the container.
+workspace_hermes_recreate_backup() {
+  local container="$1" root="${HOME}/.nemoclaw/rebuild-backups/hermes" dir="" candidate finished age db
+  for candidate in "$root"/*/; do
+    [[ -f "${candidate}rebuild-manifest.json" ]] && dir="${candidate%/}"
+  done
+  [[ -n "$dir" ]] || { err "No Hermes backup found in ${root}"; return 1; }
+  if ! jq -e '.version == 1' "${dir}/rebuild-manifest.json" >/dev/null 2>&1; then
+    err "NemoHermes can restore the newest Hermes backup itself; run: nemohermes hermes rebuild --yes"
+    return 1
+  fi
+  if ! jq -e '.sandboxName == "hermes" and .dir == "/sandbox/.hermes" and
+      ((.failedBackupDirs // []) | length) == 0' "${dir}/rebuild-manifest.json" >/dev/null 2>&1; then
+    err "The newest Hermes backup is incomplete: ${dir}"
+    return 1
+  fi
+  if [[ -n "$container" ]]; then
+    workspace_hermes_running_container_name >/dev/null &&
+      { err "Hermes is running; back it up with: spark ws backup"; return 1; }
+    finished=$(docker inspect --format '{{.State.FinishedAt}}' "$container" 2>/dev/null) || return 1
+    age=$(jq -nr --arg finished "$finished" --arg backup "${dir##*/}" '
+      ($finished | sub("[.][0-9]+Z$"; "Z") | fromdateiso8601) -
+      ($backup | capture("^(?<d>[0-9-]{10})T(?<h>[0-9]{2})-(?<m>[0-9]{2})-(?<s>[0-9]{2})") |
+        "\(.d)T\(.h):\(.m):\(.s)Z" | fromdateiso8601)' 2>/dev/null) || return 1
+    if [[ ! "$age" =~ ^-?[0-9]+$ ]] || (( age > WORKSPACE_HERMES_RECREATE_MAX_GAP_SECONDS )); then
+      err "Hermes kept running after its newest backup, so that backup misses changes: ${dir}"
+      return 1
+    fi
+  fi
+  for db in runtime/state.db kanban.db runtime/cron-executions.db; do
+    [[ -f "${dir}/${db}" ]] || continue
+    python3 -I -c '
+import sqlite3, sys
+from urllib.parse import quote
+db = sqlite3.connect("file:" + quote(sys.argv[1]) + "?mode=ro&immutable=1", uri=True)
+sys.exit(db.execute("pragma integrity_check").fetchone()[0] != "ok")
+' "${dir}/${db}" 2>/dev/null || { err "Damaged database in the Hermes backup: ${dir}/${db}"; return 1; }
+  done
+  printf '%s\n' "$dir"
+}
+
+# Copy the user state of a version 1 backup into the new sandbox. The logs, the
+# old dashboard home and the plugins that NemoHermes and Spark install again
+# stay in the backup only.
+workspace_restore_hermes_state() {
+  local backup="$1" stage binary item rc=0
+  local paths=() remote="/sandbox/.spark-restore.tar"
+  for item in SOUL.md .hermes_history memories sessions skills cron plans workspace profiles cache \
+    pairing platforms weixin skins plugins kanban.db runtime/state.db runtime/cron-executions.db; do
+    [[ -e "${backup}/${item}" ]] && paths+=("$item")
+  done
+  [[ "${#paths[@]}" -gt 0 ]] || return 1
+  binary=$(workspace_hermes_python_binary) || return 1
+  stage=$(mktemp -d) || return 1
+  (umask 077; COPYFILE_DISABLE=1 tar -C "$backup" --exclude 'plugins/nemoclaw' --exclude 'plugins/web-spark-ddgs' \
+    --exclude '*.lock' -cf "${stage}/restore.tar" "${paths[@]}") &&
+    openshell sandbox upload hermes "${stage}/restore.tar" "$remote" --no-git-ignore >/dev/null 2>&1 || rc=1
+  rm -rf "$stage"
+  [[ "$rc" -eq 0 ]] || return 1
+  nemohermes hermes exec --no-tty --timeout 300 -- "$binary" -c "$(workspace_hermes_restore_program)" \
+    "$remote" /sandbox/.hermes >/dev/null
+}
+
+# Runs inside the sandbox. Hermes and its gateway use different users that share
+# a group, so keep the modes of existing paths and give new ones group access.
+workspace_hermes_restore_program() {
+  cat <<'PY'
+import os, shutil, sqlite3, sys, tarfile, tempfile
+from pathlib import Path
+
+archive, home = Path(sys.argv[1]), Path(sys.argv[2])
+DATABASES = ("kanban.db", "runtime/state.db", "runtime/cron-executions.db")
+
+
+def rows(db):
+    names = [r[0] for r in db.execute(
+        "select name from sqlite_master where type = 'table' and name not like '%fts%'")]
+    return {n: db.execute('select count(*) from "%s"' % n).fetchone()[0] for n in names}
+
+
+def restore_database(source, target):
+    created = not target.exists()
+    old, new = sqlite3.connect(source), sqlite3.connect(target, timeout=60)
+    old.backup(new)
+    if rows(old) != rows(new):
+        sys.exit("incomplete database: %s" % target)
+    old.close()
+    new.close()
+    if created:
+        target.chmod(0o660)
+
+
+def restore_tree(source, target):
+    if not target.is_dir():
+        target.mkdir()
+        target.chmod(0o2770)
+    for entry in sorted(source.iterdir()):
+        destination = target / entry.name
+        if entry.is_symlink():
+            if destination.is_symlink() or destination.is_file():
+                destination.unlink()
+            destination.symlink_to(os.readlink(entry))
+        elif entry.is_dir():
+            restore_tree(entry, destination)
+        else:
+            created = not destination.exists()
+            shutil.copyfile(entry, destination)
+            if created:
+                destination.chmod(0o660 | (entry.stat().st_mode & 0o110))
+
+
+stage = Path(tempfile.mkdtemp(prefix=".spark-restore-", dir=str(archive.parent)))
+try:
+    with tarfile.open(archive) as tar:
+        tar.extractall(stage, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+    for name in DATABASES:
+        if (stage / name).is_file():
+            (home / name).parent.mkdir(exist_ok=True)
+            restore_database(stage / name, home / name)
+            (stage / name).unlink()
+    # Hermes updates a bundled skill only while it matches its manifest, so do
+    # not mix the files of two releases. It adds the missing skills at startup.
+    if (stage / "skills").is_dir() and (home / "skills").is_dir():
+        for entry in (home / "skills").iterdir():
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+    restore_tree(stage, home)
+finally:
+    shutil.rmtree(stage, ignore_errors=True)
+    if archive.exists():
+        archive.unlink()
+PY
+}
+
+# Remove the old sandbox and the OpenShell database, whose provider records have
+# no workspace either. The database stays in the backup directory.
+workspace_remove_old_hermes() {
+  local container="$1" dir="$2" log="$3" db
+  db="${XDG_STATE_HOME:-${HOME}/.local/state}/nemoclaw/openshell-docker-gateway/openshell.db"
+  if [[ -n "$container" ]] || jq -e '.sandboxes.hermes' "${HOME}/.nemoclaw/sandboxes.json" >/dev/null 2>&1; then
+    workspace_refresh_openshell_client_cert ||
+      { err "Could not renew the OpenShell client certificate"; return 1; }
+    nemohermes hermes destroy --yes --cleanup-gateway >>"$log" 2>&1 ||
+      { err "Could not remove the old Hermes sandbox (log: ${log})"; return 1; }
+  fi
+  [[ -f "$db" && ! -e "${dir}/openshell.db" ]] || return 0
+  if systemctl --user is-active --quiet nemoclaw-openshell-gateway.service 2>/dev/null; then
+    systemctl --user stop nemoclaw-openshell-gateway.service >>"$log" 2>&1 || return 1
+  fi
+  mv "$db"* "$dir/"
+}
+
+workspace_hermes_old_dashboard_has_chats() {
+  [[ -f "${1}/dashboard-home/state.db" ]] && python3 -I -c '
+import sqlite3, sys
+from urllib.parse import quote
+db = sqlite3.connect("file:" + quote(sys.argv[1]) + "?mode=ro&immutable=1", uri=True)
+sys.exit(db.execute("select count(*) from sessions").fetchone()[0] == 0)
+' "${1}/dashboard-home/state.db" 2>/dev/null
+}
+
+# OpenShell cannot start or update a sandbox that an older release without
+# workspaces created. Create Hermes again and restore its last backup. The
+# pending file lets the same command continue after a failure.
+workspace_recreate_hermes() {
+  local container backup="" dir="" stamp log pending="${WORKSPACE_CONFIG_DIR}/hermes-restore-pending"
+  if [[ -s "$pending" ]]; then
+    { IFS= read -r backup && IFS= read -r dir; } < "$pending" || return 1
+    [[ -d "$backup" && -d "$dir" ]] || { err "The pending Hermes backup is missing: ${backup}"; return 1; }
+  fi
+  if jq -e '(.sandboxes // {} | keys) - ["hermes"] | length > 0' "${HOME}/.nemoclaw/sandboxes.json" >/dev/null 2>&1; then
+    err "Other NemoClaw sandboxes use the same OpenShell gateway; remove or move them first"
+    return 1
+  fi
+  log="${WORKSPACE_CONFIG_DIR}/hermes-recreate.log"
+  (umask 077; : >> "$log") && chmod 600 "$log" || return 1
+
+  if [[ -z "$backup" ]] || ! workspace_hermes_running_container_name >/dev/null ||
+    ! workspace_hermes_sandbox_current; then
+    container=$(workspace_hermes_container_name 2>/dev/null || true)
+    if [[ -z "$backup" ]]; then
+      backup=$(workspace_hermes_recreate_backup "$container") || return 1
+      info "Hermes backup: ${backup}"
+      stamp=$(date +%Y%m%d-%H%M%S)
+      dir="${WORKSPACE_DATA_DIR}/backups/hermes-recreate-${stamp}"
+      (umask 077; mkdir -p "$dir") || return 1
+      cp -p "${HOME}/.nemoclaw/sandboxes.json" "$dir/" 2>/dev/null || true
+      if [[ -n "$container" ]]; then
+        docker commit "$container" "spark-hermes-backup:${stamp}" >>"$log" 2>&1 ||
+          { err "Could not save the old Hermes container (log: ${log})"; return 1; }
+        info "Old Hermes container saved as image spark-hermes-backup:${stamp}"
+      fi
+      (umask 077; printf '%s\n%s\n' "$backup" "$dir" > "$pending") || return 1
+    fi
+    workspace_remove_old_hermes "$container" "$dir" "$log" || return 1
+    info "Old Hermes sandbox removed; its registration is in ${dir}"
+    warn "Creating Hermes again; this can take several minutes (log: ${log})"
+    (
+      nemohermes_export_workspace_env || exit 1
+      workspace_secure_nemoclaw_dirs || exit 1
+      export TMPDIR=/tmp NEMOCLAW_HERMES_DASHBOARD_HOST=127.0.0.1
+      nemohermes onboard --non-interactive --yes-i-accept-third-party-software --yes --no-gpu \
+        --control-ui-port "$NEMOCLAW_DASHBOARD_PORT"
+    ) >>"$log" 2>&1 || { err "Could not create Hermes; run the same command again (log: ${log})"; return 1; }
+  fi
+
+  workspace_restore_hermes_state "$backup" 2>>"$log" ||
+    { err "Could not restore ${backup}; run the same command again (log: ${log})"; return 1; }
+  rm -f "$pending"
+  info "Hermes state restored"
+  ! workspace_hermes_old_dashboard_has_chats "$backup" ||
+    warn "Chats of the old dashboard are not imported; they stay in ${backup}/dashboard-home"
+  workspace_set_env_key HERMES_ONBOARD_STATUS configured
+  nemohermes hermes gateway restart --quiet >>"$log" 2>&1 || return 1
+  workspace_configure_hermes_web || { err "Could not configure Hermes DuckDuckGo web search"; return 1; }
 }
 
 workspace_nemohermes_maintained_release() {
@@ -14922,7 +15190,8 @@ workspace_restart() {
 cmd_workspace_repair_help() {
   cat <<EOF
 
-  ${BOLD}Usage:${NC} spark ws repair [--yes] [--force-hermes-rebuild] [--remote user@host]
+  ${BOLD}Usage:${NC} spark ws repair [--yes] [--recreate-hermes | --force-hermes-rebuild]
+                         [--remote user@host]
 
   Repairs runtime drift without deleting workspace data. Delegates model and
   LiteLLM recovery to spark repair, restores private proxies, rebuilds Hermes
@@ -14930,6 +15199,9 @@ cmd_workspace_repair_help() {
 
   ${BOLD}Flags:${NC}
     --yes               Accept transactional Hermes rebuild when required.
+    --recreate-hermes   Create Hermes again from its last backup when an OpenShell
+                        upgrade left a sandbox that cannot start. Saves the old
+                        container as a Docker image first.
     --force-hermes-rebuild
                         Recreate an unrecoverable Hermes sandbox even if its
                         backup is incomplete. May lose Hermes state; never n8n.
@@ -14939,20 +15211,23 @@ EOF
 }
 
 workspace_repair() {
-  local auto_yes=0 force_rebuild=0 remote_spec="" model task_manager
+  local auto_yes=0 force_rebuild=0 recreate=0 remote_spec="" model task_manager
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --yes) auto_yes=1; shift ;;
       --force-hermes-rebuild) force_rebuild=1; auto_yes=1; shift ;;
+      --recreate-hermes) recreate=1; auto_yes=1; shift ;;
       --remote) remote_spec="${2:-}"; [[ -n "$remote_spec" ]] || die "--remote requires user@host"; shift 2 ;;
       -h|--help) cmd_workspace_repair_help; return 0 ;;
       *) die "Unknown ws repair flag: $1" ;;
     esac
   done
+  [[ "$force_rebuild$recreate" != "11" ]] || die "Use only one of --recreate-hermes and --force-hermes-rebuild"
   if [[ -n "$remote_spec" ]]; then
     local args=(repair)
     [[ "$auto_yes" == "1" ]] && args+=(--yes)
     [[ "$force_rebuild" == "1" ]] && args+=(--force-hermes-rebuild)
+    [[ "$recreate" == "1" ]] && args+=(--recreate-hermes)
     workspace_remote_workspace_cmd "$remote_spec" "${args[@]}"
     return $?
   fi
@@ -14972,7 +15247,9 @@ workspace_repair() {
     err "Could not expose LiteLLM to OpenShell"
     return 1
   }
-  if [[ "$force_rebuild" == "1" ]] || workspace_hermes_mcp_config_drift_detected; then
+  if [[ "$recreate" == "1" ]]; then
+    workspace_recreate_hermes || return 1
+  elif [[ "$force_rebuild" == "1" ]] || workspace_hermes_mcp_config_drift_detected; then
     if [[ "$auto_yes" != "1" ]]; then
       is_interactive || die "Hermes MCP config drift requires confirmation" "Run: spark ws repair --yes"
       confirm "Rebuild Hermes from its registered NemoClaw state?" || return 1
@@ -19189,6 +19466,7 @@ nemohermes_rebuild_with_workspace_env() {
 # Update NemoHermes first: a rebuild uses the Hermes version that the installed
 # NemoHermes pins. Its installer normally rebuilds the sandbox too.
 nemohermes_update_with_workspace_env() {
+  workspace_start_hermes_for_update || return 1
   (nemohermes_export_workspace_env || exit 1; workspace_update_nemohermes_if_needed) || return 1
   hash -r
   workspace_hermes_sandbox_current || nemohermes_rebuild_with_workspace_env --yes
