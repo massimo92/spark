@@ -16697,7 +16697,7 @@ workspace_hermes_container_name() {
 
 workspace_hermes_running_container_name() {
   local container
-  container=$(workspace_hermes_container_name "$@") || return 1
+  container=$(workspace_hermes_container_name "${1:-$(workspace_hermes_active_sandbox)}") || return 1
   docker ps --format '{{.Names}}' 2>/dev/null | grep -Fx "$container"
 }
 
@@ -16721,9 +16721,10 @@ workspace_hermes_env() {
     PATH=/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin
 }
 
-# Run a command in the sandbox. --stdin passes the input of the caller.
+# Run a command in the sandbox in use, which is the NemoHermes one before the
+# migration. --stdin passes the input of the caller.
 workspace_hermes_exec() {
-  local timeout=60 use_stdin=0 line
+  local timeout=60 use_stdin=0 line sandbox
   local env_args=()
   while [[ "${1:-}" == --* ]]; do
     case "$1" in
@@ -16734,10 +16735,11 @@ workspace_hermes_exec() {
     esac
   done
   while IFS= read -r line; do env_args+=("$line"); done < <(workspace_hermes_env)
+  sandbox=$(workspace_hermes_active_sandbox)
   if [[ "$use_stdin" == "1" ]]; then
-    openshell sandbox exec -n "$WORKSPACE_HERMES_SANDBOX" --no-tty --timeout "$timeout" -- env "${env_args[@]}" "$@"
+    openshell sandbox exec -n "$sandbox" --no-tty --timeout "$timeout" -- env "${env_args[@]}" "$@"
   else
-    openshell sandbox exec -n "$WORKSPACE_HERMES_SANDBOX" --no-tty --timeout "$timeout" -- env "${env_args[@]}" "$@" </dev/null
+    openshell sandbox exec -n "$sandbox" --no-tty --timeout "$timeout" -- env "${env_args[@]}" "$@" </dev/null
   fi
 }
 
@@ -16800,6 +16802,10 @@ export HERMES_WRITE_SAFE_ROOT=/sandbox HERMES_WEB_DIST=/opt/hermes/hermes_cli/we
 export HERMES_TUI_DIR=/opt/hermes/ui-tui PATH="/opt/hermes/bin:/opt/hermes/.venv/bin:$PATH"
 export API_SERVER_ENABLED=true API_SERVER_HOST=127.0.0.1 API_SERVER_PORT="$2"
 dashboard_port="$1"
+# A sandbox that gets the data of another one waits until Spark has copied it.
+if [ "${3:-}" = hold ]; then
+  while [ ! -e /sandbox/.spark-released ]; do sleep 1; done
+fi
 mkdir -p "$HERMES_HOME/logs" "$HERMES_HOME/plugins" "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
 grep -q '^API_SERVER_KEY=' "$HERMES_HOME/.env" 2>/dev/null ||
@@ -16884,14 +16890,21 @@ workspace_hermes_build_image() {
   return "$rc"
 }
 
+# Docker keeps the ID of the image in the container, not always its tag.
 workspace_hermes_sandbox_image() {
-  local container
+  local container id
   container=$(workspace_hermes_container_name) || return 1
-  docker inspect --format '{{.Config.Image}}' "$container" 2>/dev/null
+  id=$(docker inspect --format '{{.Image}}' "$container" 2>/dev/null) || return 1
+  docker image inspect --format '{{range .RepoTags}}{{println .}}{{end}}' "$id" 2>/dev/null |
+    grep -m 1 '^spark-hermes:'
 }
 
 workspace_hermes_image_current() {
-  [[ "$(workspace_hermes_sandbox_image)" == "$(workspace_hermes_image_tag)" ]]
+  local container current expected
+  container=$(workspace_hermes_container_name) || return 1
+  current=$(docker inspect --format '{{.Image}}' "$container" 2>/dev/null) || return 1
+  expected=$(docker image inspect --format '{{.Id}}' "$(workspace_hermes_image_tag)" 2>/dev/null) || return 1
+  [[ "$current" == "$expected" ]]
 }
 
 # --- Network rules -----------------------------------------------------------
@@ -17324,21 +17337,31 @@ workspace_hermes_login_enforced() {
 
 # --- Processes and ports -----------------------------------------------------
 
-workspace_hermes_signal() {
+# The main process of the sandbox starts a process again when it ends. Wait for
+# the new one: the old one can still answer for a moment.
+workspace_hermes_restart_process() {
   local container
   container=$(workspace_hermes_running_container_name) || return 1
-  docker exec "$container" sh -c 'kill "$(cat /tmp/spark-$1.pid)"' spark-signal "$1" >/dev/null 2>&1
+  docker exec "$container" sh -c '
+    file="/tmp/spark-$1.pid"
+    old=$(cat "$file") || exit 1
+    kill "$old" 2>/dev/null
+    tries=0
+    while [ "$(cat "$file")" = "$old" ] && [ "$tries" -lt 60 ]; do
+      sleep 1
+      tries=$((tries + 1))
+    done
+    [ "$(cat "$file")" != "$old" ]
+  ' spark-restart "$1" >/dev/null 2>&1 || return 1
+  workspace_hermes_wait_ready
 }
 
-# The main process of the sandbox starts them again.
 workspace_hermes_restart_gateway() {
-  workspace_hermes_signal gateway || return 1
-  workspace_hermes_wait_ready
+  workspace_hermes_restart_process gateway
 }
 
 workspace_hermes_restart_dashboard() {
-  workspace_hermes_signal dashboard || return 1
-  workspace_hermes_wait_ready
+  workspace_hermes_restart_process dashboard
 }
 
 workspace_hermes_gateway_has_env() {
@@ -17604,9 +17627,10 @@ workspace_hermes_log_file() {
 }
 
 # Creating streams the output of the main process, which never ends, so it runs
-# in the background until the sandbox is ready.
+# in the background until the sandbox is ready. With "hold", Hermes does not
+# start before workspace_hermes_release.
 workspace_hermes_create_sandbox() {
-  local image="$1" policy log pid attempt attempts="${SPARK_WORKSPACE_HERMES_CREATE_ATTEMPTS:-600}" rc=1
+  local image="$1" hold="${2:-}" policy log pid attempt attempts="${SPARK_WORKSPACE_HERMES_CREATE_ATTEMPTS:-600}" rc=1
   local args=()
   policy=$(mktemp "${TMPDIR:-/tmp}/spark-hermes-policy.XXXXXX") || return 1
   workspace_hermes_base_policy > "$policy" || { rm -f "$policy"; return 1; }
@@ -17615,7 +17639,7 @@ workspace_hermes_create_sandbox() {
   args=(sandbox create --name "$WORKSPACE_HERMES_SANDBOX" --from "$image" --policy "$policy" --no-tty)
   ! workspace_hermes_tavily_key_stored || args+=(--provider "$WORKSPACE_HERMES_TAVILY_PROVIDER")
   nohup openshell "${args[@]}" -- /usr/local/bin/spark-hermes-start \
-    "$WORKSPACE_HERMES_PORT" "$WORKSPACE_HERMES_LOCAL_PORT" >>"$log" 2>&1 </dev/null &
+    "$WORKSPACE_HERMES_PORT" "$WORKSPACE_HERMES_LOCAL_PORT" "$hold" >>"$log" 2>&1 </dev/null &
   pid=$!
   for ((attempt = 1; attempt <= attempts; attempt++)); do
     case "$(workspace_hermes_phase)" in
@@ -17648,18 +17672,19 @@ workspace_hermes_export_home() {
   (umask 077; mkdir -p "$dir") && docker cp "${container}:/sandbox/.hermes/." "$dir/" >/dev/null 2>&1
 }
 
-# Copy files into the stopped new sandbox, owned by its user.
+# Copy files into a held sandbox, as its user. Hermes is not running yet, so no
+# open database gets in the way.
 workspace_hermes_import_home() {
-  local dir="$1" container owner=()
-  shift
+  local dir="$1" container
   container=$(workspace_hermes_container_name) || return 1
-  if tar --version 2>/dev/null | grep -q GNU; then
-    owner=(--owner=1500 --group=1500 --numeric-owner)
-  else
-    owner=(--uid 1500 --gid 1500 --numeric-owner)
-  fi
-  COPYFILE_DISABLE=1 tar "${owner[@]}" -C "$dir" --exclude '*.lock' --exclude '*.pid' --exclude '*.sock' -cf - "$@" |
-    docker cp -a - "${container}:/sandbox/.hermes" >/dev/null 2>&1
+  COPYFILE_DISABLE=1 tar -C "$dir" --exclude '*.lock' --exclude '*.pid' --exclude '*.sock' -cf - . |
+    docker exec -i -u 1500:1500 "$container" tar -C /sandbox/.hermes --no-same-owner -xf - >/dev/null 2>&1
+}
+
+workspace_hermes_release() {
+  local container
+  container=$(workspace_hermes_container_name) || return 1
+  docker exec -u 1500:1500 "$container" touch /sandbox/.spark-released >/dev/null 2>&1
 }
 
 workspace_hermes_session_count() {
@@ -17676,14 +17701,12 @@ else:
 ' "$1" 2>/dev/null
 }
 
-# Create the sandbox from an image and fill it with the given files.
+# Create the sandbox from an image and fill it with the files of a directory.
 workspace_hermes_create_with_home() {
   local image="$1" dir="$2"
-  shift 2
-  workspace_hermes_create_sandbox "$image" &&
-    openshell sandbox stop "$WORKSPACE_HERMES_SANDBOX" >/dev/null 2>&1 &&
-    workspace_hermes_wait_phase "$WORKSPACE_HERMES_SANDBOX" Stopped &&
-    workspace_hermes_import_home "$dir" "$@" &&
+  workspace_hermes_create_sandbox "$image" hold &&
+    workspace_hermes_import_home "$dir" &&
+    workspace_hermes_release &&
     workspace_start_hermes_private_proxy
 }
 
@@ -17703,13 +17726,13 @@ workspace_hermes_recreate() {
     { err "Could not copy the Hermes data; nothing was changed"; return 1; }
   info "Hermes data saved in ${saved}"
   workspace_hermes_delete_sandbox || { err "Could not remove the old Hermes sandbox"; return 1; }
-  if workspace_hermes_create_with_home "$image" "$saved" .; then
+  if workspace_hermes_create_with_home "$image" "$saved"; then
     workspace_hermes_reapply || warn "Some Hermes settings were not applied; run: spark ws repair"
     return 0
   fi
   err "The new Hermes does not work; going back to the previous one"
   ! workspace_hermes_container_name >/dev/null || workspace_hermes_delete_sandbox || return 1
-  workspace_hermes_create_with_home "$old_image" "$saved" . ||
+  workspace_hermes_create_with_home "$old_image" "$saved" ||
     err "Could not restore the previous Hermes; its data is in ${saved}"
   return 1
 }
@@ -17723,10 +17746,33 @@ workspace_hermes_legacy_items() {
   done
 }
 
+# From a copy of a NemoHermes home, keep what Hermes can use, in its new places.
+workspace_hermes_stage_legacy() {
+  local saved="$1" stage="$2" item
+  local items=()
+  (umask 077; mkdir -p "$stage") || return 1
+  while IFS= read -r item; do items+=("$item"); done < <(workspace_hermes_legacy_items "$saved")
+  if [[ "${#items[@]}" -gt 0 ]]; then
+    (cd "$saved" && tar -cf - "${items[@]}") | tar -C "$stage" -xf - || return 1
+  fi
+  [[ ! -e "${stage}/plugins/nemoclaw" ]] || mv "${stage}/plugins/nemoclaw" "${saved}.plugin-nemoclaw"
+  [[ ! -e "${stage}/plugins/web-spark-ddgs" ]] || mv "${stage}/plugins/web-spark-ddgs" "${saved}.plugin-ddgs"
+  # NemoHermes keeps the databases in runtime/.
+  if [[ -f "${saved}/runtime/state.db" ]]; then
+    cp -p "${saved}/runtime/state.db"* "$stage/" || return 1
+  fi
+  if [[ -f "${saved}/runtime/cron-executions.db" && ! -f "${stage}/cron/executions.db" ]]; then
+    mkdir -p "${stage}/cron" && cp -p "${saved}/runtime/cron-executions.db" "${stage}/cron/executions.db" || return 1
+  fi
+  # Clients of the API keep their key.
+  if [[ -f "${saved}/.env" ]] && grep -q '^API_SERVER_KEY=' "${saved}/.env"; then
+    (umask 077; grep '^API_SERVER_KEY=' "${saved}/.env" > "${stage}/.env")
+  fi
+}
+
 # Copy a NemoHermes Hermes into the new sandbox. The old one stays stopped.
 workspace_hermes_migrate() {
-  local container saved stage image before after item
-  local items=()
+  local container saved stage image before after
   workspace_hermes_build_image || return 1
   image=$(workspace_hermes_image_tag) || return 1
   container=$(workspace_hermes_container_name "$WORKSPACE_HERMES_LEGACY_SANDBOX") || return 1
@@ -17734,38 +17780,23 @@ workspace_hermes_migrate() {
   docker stop "$container" >/dev/null 2>&1 || true
   saved="${WORKSPACE_DATA_DIR}/backups/nemohermes-home-$(date +%Y%m%d-%H%M%S)"
   stage="${saved}.stage"
-  if ! workspace_hermes_export_home "$container" "$saved"; then
+  if ! workspace_hermes_export_home "$container" "$saved" || ! workspace_hermes_stage_legacy "$saved" "$stage"; then
     err "Could not copy the NemoHermes data"
     workspace_legacy_hermes_start || true
     return 1
   fi
-  (umask 077; mkdir -p "$stage") || return 1
-  while IFS= read -r item; do items+=("$item"); done < <(workspace_hermes_legacy_items "$saved")
-  [[ "${#items[@]}" -eq 0 ]] || (cd "$saved" && tar -cf - "${items[@]}") | tar -C "$stage" -xf - || return 1
-  rm -rf "${stage}/plugins/nemoclaw" "${stage}/plugins/web-spark-ddgs"
-  # NemoHermes keeps the databases in runtime/.
-  [[ ! -f "${saved}/runtime/state.db" ]] || cp -p "${saved}/runtime/state.db"* "$stage/"
-  if [[ -f "${saved}/runtime/cron-executions.db" ]]; then
-    mkdir -p "${stage}/cron"
-    [[ -f "${stage}/cron/executions.db" ]] || cp -p "${saved}/runtime/cron-executions.db" "${stage}/cron/executions.db"
-  fi
-  if [[ -f "${saved}/.env" ]] && grep -q '^API_SERVER_KEY=' "${saved}/.env"; then
-    (umask 077; grep '^API_SERVER_KEY=' "${saved}/.env" > "${stage}/.env")
-  fi
   before=$(workspace_hermes_session_count "$saved")
-  if workspace_hermes_create_with_home "$image" "$stage" .; then
+  if workspace_hermes_create_with_home "$image" "$stage"; then
     after=$(workspace_hermes_exec --timeout 30 -- /opt/hermes/.venv/bin/python -c '
 import sqlite3
 print(sqlite3.connect("/sandbox/.hermes/state.db").execute("select count(*) from sessions").fetchone()[0])
 ' 2>/dev/null | tail -n 1)
     if [[ "$after" =~ ^[0-9]+$ && "$after" -ge "${before:-0}" ]]; then
-      rm -rf "$stage"
       info "Hermes migrated: ${after} chats; the NemoHermes copy stays stopped"
       return 0
     fi
     err "Only ${after:-0} of ${before} chats arrived"
   fi
-  rm -rf "$stage"
   workspace_hermes_stop_forwards
   ! workspace_hermes_container_name >/dev/null || workspace_hermes_delete_sandbox || true
   err "Migration failed; starting NemoHermes again"
