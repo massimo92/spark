@@ -11953,6 +11953,198 @@ EOF
   [[ "$calls" == $'installer hermes v0.0.148 1 0022\nhermes rebuild --yes' ]]
 }
 
+test_update_stops_when_nemohermes_installer_fails() {
+  local tmp fake_bin calls out
+  tmp=$(mktemp -d); fake_bin="${tmp}/bin"; make_fake_bin "$fake_bin"
+  make_nemohermes_workspace_env "${tmp}/home"
+  make_nemoclaw_clone "$tmp" "${tmp}/home" 2026-12-14T00:00:00Z 2026-08-05T00:00:00Z
+  printf '{"sandboxes":{"hermes":{"nemoclawVersion":"0.1.0"}}}\n' > "${tmp}/home/.nemoclaw/sandboxes.json"
+  mv "${fake_bin}/curl" "${fake_bin}/curl-default"
+  # The installer replaces the CLI and then stops at the sandbox backup.
+  cat > "${fake_bin}/curl" <<'EOF'
+#!/usr/bin/env bash
+[[ "$*" == *"https://www.nvidia.com/nemoclaw.sh"* ]] || exec curl-default "$@"
+echo 'echo installer >> "$FAKE_NEMOHERMES_FILE"
+git -C "$HOME/.nemoclaw/source" fetch -q origin lkg && git -C "$HOME/.nemoclaw/source" checkout -q FETCH_HEAD
+exit 1'
+EOF
+  chmod +x "${fake_bin}/curl"
+  out=$(printf 'y\n' | env -u NVM_DIR HOME="${tmp}/home" PATH="${fake_bin}:$PATH" \
+    SPARK_NEMOCLAW_REPO_URL="file://${tmp}/nemoclaw" FAKE_NEMOHERMES_FILE="${tmp}/nemohermes.log" \
+    FAKE_NEMOHERMES_UPDATE_CHECK=$'Current NemoHermes version: 0.1.0\nLatest maintained version: 0.0.148\nUpdate available:         no' \
+    FAKE_NEMOHERMES_VERSION='nemohermes v0.0.148' \
+    "$SPARK" update --nemohermes 2>&1)
+  calls=$(grep -E '^(installer|hermes rebuild)' "${tmp}/nemohermes.log" || true)
+  rm -rf "$tmp"
+  [[ "$calls" == installer ]] && [[ "$out" == *"Failed to update NemoHermes sandbox"* ]]
+}
+
+test_update_starts_hermes_before_nemohermes_or_stops() {
+  local out
+  out=$(SPARK_WORKSPACE_HERMES_START_ATTEMPTS=1 bash -c '
+    source "$1"
+    running=0 can_start=1
+    workspace_hermes_container_name() { printf "openshell-hermes-1\n"; }
+    workspace_hermes_running_container_name() { [[ "$running" == 1 ]]; }
+    workspace_refresh_openshell_client_cert() { :; }
+    nemohermes() { printf "nemohermes %s\n" "$*" >&2; running="$can_start"; }
+    nemohermes_export_workspace_env() { :; }
+    workspace_update_nemohermes_if_needed() { printf "update\n"; }
+    workspace_hermes_sandbox_current() { :; }
+    { nemohermes_update_with_workspace_env && printf "updated\n"; } 2>/dev/null
+    running=0 can_start=0
+    nemohermes_update_with_workspace_env 2>&1 || printf "stopped\n"
+  ' _ "$SPARK")
+  [[ "$(grep -cx update <<< "$out")" == 1 ]] && [[ "$out" == *updated* ]] &&
+    [[ "$out" == *"spark ws repair --recreate-hermes"* ]] && [[ "$out" == *stopped ]]
+}
+
+test_workspace_renews_openshell_client_certificate() {
+  local tmp out
+  tmp=$(mktemp -d)
+  mkdir -p "${tmp}/.config/openshell/gateways/nemoclaw/mtls" "${tmp}/.local/state/nemoclaw/openshell-docker-gateway/tls"
+  printf old > "${tmp}/.config/openshell/gateways/nemoclaw/mtls/ca.crt"
+  printf new > "${tmp}/.local/state/nemoclaw/openshell-docker-gateway/tls/ca.crt"
+  printf '{"gateway_endpoint":"https://127.0.0.1:8080"}\n' > "${tmp}/.config/openshell/gateways/nemoclaw/metadata.json"
+  out=$(env -u XDG_STATE_HOME -u XDG_CONFIG_HOME HOME="$tmp" bash -c '
+    source "$1"
+    registered="$HOME/.config/openshell/gateways/nemoclaw" add_rc=1
+    openshell() {
+      printf "%s\n" "$*" >> "$HOME/calls"
+      case "$2" in
+        remove) rm -r "$registered" ;;
+        add) [[ "$add_rc" == 0 ]] || return 1
+          mkdir -p "$registered/mtls"; cp "$OPENSHELL_LOCAL_TLS_DIR/ca.crt" "$registered/mtls/" ;;
+      esac
+    }
+    # A failed registration must not lose the previous one.
+    workspace_refresh_openshell_client_cert >/dev/null 2>&1 || cat "$registered/mtls/ca.crt"
+    add_rc=0
+    workspace_refresh_openshell_client_cert >/dev/null 2>&1 && cat "$registered/mtls/ca.crt"
+    : > "$HOME/calls"
+    workspace_refresh_openshell_client_cert && [[ ! -s "$HOME/calls" ]] && printf " unchanged"
+  ' _ "$SPARK")
+  rm -rf "$tmp"
+  [[ "$out" == "oldnew unchanged" ]]
+}
+
+make_hermes_backup() {
+  local dir="$1/.nemoclaw/rebuild-backups/hermes/2026-12-29T09-24-59-865Z"
+  mkdir -p "${dir}/runtime" "${dir}/skills/mine" "${dir}/plugins/nemoclaw" "${dir}/plugins/own" "${dir}/logs"
+  printf '{"version":1,"sandboxName":"hermes","dir":"/sandbox/.hermes","failedBackupDirs":[]}\n' > "${dir}/rebuild-manifest.json"
+  printf 'soul\n' > "${dir}/SOUL.md"; printf 'mine\n' > "${dir}/skills/mine/SKILL.md"
+  printf 'old\n' > "${dir}/plugins/nemoclaw/plugin.yaml"; printf 'own\n' > "${dir}/plugins/own/plugin.yaml"
+  python3 -I -c '
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("create table sessions (id text)")
+db.executemany("insert into sessions values (?)", [("a",), ("b",)])
+db.commit()
+' "${dir}/runtime/state.db"
+  printf '%s\n' "$dir"
+}
+
+test_workspace_recreate_hermes_checks_the_backup() {
+  local tmp dir out
+  tmp=$(mktemp -d); dir=$(make_hermes_backup "$tmp")
+  out=$(HOME="$tmp" bash -c '
+    source "$1"
+    stopped_at=2026-12-29T09:25:15.52326264Z running=1
+    docker() { printf "%s\n" "$stopped_at"; }
+    workspace_hermes_running_container_name() { return "$running"; }
+    check() { workspace_hermes_recreate_backup "$@" >/dev/null 2>&1 && printf "ok " || printf "refused "; }
+    check old-container
+    stopped_at=2026-12-29T10:25:15Z; check old-container
+    stopped_at=2026-12-29T09:25:15Z running=0; check old-container
+    running=1
+    printf broken > "$2/kanban.db"; check old-container; rm "$2/kanban.db"
+    sed -i.bak "s/\\[\\]/[\"skills\"]/" "$2/rebuild-manifest.json"; check old-container
+    rm -r "$2"; check ""
+  ' _ "$SPARK" "$dir")
+  rm -rf "$tmp"
+  [[ "$out" == "ok refused refused refused refused refused " ]] || { printf '%s\n' "$out"; return 1; }
+}
+
+test_workspace_recreate_hermes_saves_before_removing_and_resumes() {
+  local tmp out expected
+  tmp=$(mktemp -d); make_hermes_backup "$tmp" >/dev/null
+  mkdir -p "${tmp}/.config/spark/workspace" "${tmp}/.local/state/nemoclaw/openshell-docker-gateway"
+  printf '{"sandboxes":{"hermes":{}}}\n' > "${tmp}/.nemoclaw/sandboxes.json"
+  printf old > "${tmp}/.local/state/nemoclaw/openshell-docker-gateway/openshell.db"
+  out=$(env -u XDG_STATE_HOME -u XDG_CONFIG_HOME -u XDG_DATA_HOME HOME="$tmp" bash -c '
+    source "$1"
+    current_container=openshell-hermes-1 onboard_rc=1 restore_rc=1 commit_rc=1
+    WORKSPACE_CONFIG_DIR="$HOME/.config/spark/workspace" WORKSPACE_DATA_DIR="$HOME/data"
+    note() { printf "%s\n" "$*" >> "$HOME/calls"; }
+    workspace_hermes_container_name() { printf "%s\n" "$current_container"; }
+    workspace_hermes_running_container_name() { [[ "$current_container" == new ]]; }
+    workspace_hermes_sandbox_current() { [[ "$current_container" == new ]]; }
+    workspace_refresh_openshell_client_cert() { :; }
+    systemctl() { return 1; }
+    docker() { case "$1" in
+      inspect) printf "2026-12-29T09:25:15Z\n" ;;
+      commit) note "commit $2"; return "$commit_rc" ;;
+    esac; }
+    nemohermes_export_workspace_env() { export NEMOCLAW_DASHBOARD_PORT=18789; }
+    workspace_secure_nemoclaw_dirs() { :; }
+    nemohermes() { case "$*" in
+      *destroy*) note "$*"; current_container=""; printf "{\"sandboxes\":{}}\n" > "$HOME/.nemoclaw/sandboxes.json" ;;
+      onboard*) note onboard; return "$onboard_rc" ;;
+    esac; }
+    workspace_restore_hermes_state() { note "restore ${1##*/}"; return "$restore_rc"; }
+    workspace_set_env_key() { :; }
+    workspace_configure_hermes_web() { note web; }
+    step() { note "-"; if workspace_recreate_hermes >/dev/null 2>&1; then note "rc 0"; else note "rc 1"; fi; }
+    step
+    commit_rc=0; step
+    [[ -f "$(echo "$HOME"/data/backups/hermes-recreate-*/openshell.db)" ]] && note "database kept"
+    printf new > "$HOME/.local/state/nemoclaw/openshell-docker-gateway/openshell.db"
+    onboard_rc=0; step
+    current_container=new; restore_rc=0; step
+    [[ ! -e "$WORKSPACE_CONFIG_DIR/hermes-restore-pending" ]] && note "finished"
+    [[ "$(cat "$HOME/.local/state/nemoclaw/openshell-docker-gateway/openshell.db")" == new ]] && note "new database"
+    printf "{\"sandboxes\":{\"hermes\":{},\"other\":{}}}\n" > "$HOME/.nemoclaw/sandboxes.json"
+    step
+    cat "$HOME/calls"
+  ' _ "$SPARK")
+  rm -rf "$tmp"
+  expected=$'-\ncommit openshell-hermes-1\nrc 1
+-\ncommit openshell-hermes-1\nhermes destroy --yes --cleanup-gateway\nonboard\nrc 1\ndatabase kept
+-\nonboard\nrestore 2026-12-29T09-24-59-865Z\nrc 1
+-\nrestore 2026-12-29T09-24-59-865Z\nweb\nrc 0\nfinished\nnew database
+-\nrc 1'
+  [[ "$out" == "$expected" ]] || { printf '%s\n' "$out"; return 1; }
+}
+
+test_workspace_restores_hermes_state_into_new_sandbox() {
+  local tmp dir out
+  tmp=$(mktemp -d); dir=$(make_hermes_backup "$tmp")
+  mkdir -p "${tmp}/sandbox/.hermes/runtime" "${tmp}/sandbox/.hermes/skills/bundled" "${tmp}/sandbox/.hermes/plugins"
+  printf 'new\n' > "${tmp}/sandbox/.hermes/skills/bundled/SKILL.md"
+  printf 'model: main\n' > "${tmp}/sandbox/.hermes/config.yaml"
+  chmod 770 "${tmp}/sandbox/.hermes" "${tmp}/sandbox/.hermes/runtime"
+  # Hermes already created its database in the new sandbox.
+  python3 -I -c 'import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.execute("create table sessions (id text)"); db.commit()' \
+    "${tmp}/sandbox/.hermes/runtime/state.db"
+  out=$(HOME="$tmp" bash -c '
+    source "$1"
+    workspace_hermes_python_binary() { command -v python3; }
+    openshell() { [[ "$1 $2 $3" == "sandbox upload hermes" ]] && cp "$4" "$HOME$5"; }
+    nemohermes() {
+      while [[ "$1" != -- ]]; do shift; done
+      shift
+      "$1" "$2" "$3" "$HOME$4" "$HOME$5"
+    }
+    workspace_restore_hermes_state "$2" || exit 1
+    cd "$HOME/sandbox" && find . -type f | LC_ALL=C sort | tr "\n" " "
+    cat .hermes/SOUL.md .hermes/config.yaml
+    python3 -I -c "import os, sqlite3, stat; print(sqlite3.connect(\".hermes/runtime/state.db\").execute(\"select count(*) from sessions\").fetchone()[0], *(oct(stat.S_IMODE(os.stat(p).st_mode)) for p in (\".hermes\", \".hermes/runtime\", \".hermes/skills/mine\", \".hermes/SOUL.md\")))"
+  ' _ "$SPARK" "$dir")
+  rm -rf "$tmp"
+  [[ "$out" == "./.hermes/SOUL.md ./.hermes/config.yaml ./.hermes/plugins/own/plugin.yaml ./.hermes/runtime/state.db ./.hermes/skills/mine/SKILL.md soul"$'\n'"model: main"$'\n'"2 0o770 0o770 0o2770 0o660" ]] ||
+    { printf '%s\n' "$out"; return 1; }
+}
+
 test_update_rebuilds_sandbox_only_when_another_nemohermes_built_it() {
   local tmp fake_bin check calls current
   check=$'Current NemoHermes version: 0.0.148\nLatest maintained version: 0.0.148\nUpdate available:         no'
@@ -12244,6 +12436,12 @@ run_test "update NemoHermes failure explains rebuild env" test_update_nemohermes
 run_test "update NemoHermes rebuild uses stored compatible key" test_update_nemohermes_rebuild_uses_stored_compatible_key
 run_test "update detects a NemoHermes clone older than the maintained release" test_update_detects_nemohermes_clone_older_than_maintained_release
 run_test "update installs NemoHermes before rebuilding the sandbox" test_update_installs_nemohermes_before_rebuilding_sandbox
+run_test "update stops when the NemoHermes installer fails" test_update_stops_when_nemohermes_installer_fails
+run_test "update starts Hermes before NemoHermes or stops" test_update_starts_hermes_before_nemohermes_or_stops
+run_test "workspace renews a stale OpenShell client certificate" test_workspace_renews_openshell_client_certificate
+run_test "Hermes recreation checks the backup first" test_workspace_recreate_hermes_checks_the_backup
+run_test "Hermes recreation saves before removing and resumes" test_workspace_recreate_hermes_saves_before_removing_and_resumes
+run_test "Hermes state is restored into a new sandbox" test_workspace_restores_hermes_state_into_new_sandbox
 run_test "update rebuilds the sandbox only when another NemoHermes built it" test_update_rebuilds_sandbox_only_when_another_nemohermes_built_it
 run_test "update does not suggest NGC downgrade" test_update_does_not_suggest_ngc_downgrade
 run_test "models recommend suggests vLLM models" test_models_recommend_vllm

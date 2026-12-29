@@ -143,6 +143,7 @@ nemohermes_rebuild_with_workspace_env() {
 # Update NemoHermes first: a rebuild uses the Hermes version that the installed
 # NemoHermes pins. Its installer normally rebuilds the sandbox too.
 nemohermes_update_with_workspace_env() {
+  workspace_start_hermes_for_update || return 1
   (nemohermes_export_workspace_env || exit 1; workspace_update_nemohermes_if_needed) || return 1
   hash -r
   workspace_hermes_sandbox_current || nemohermes_rebuild_with_workspace_env --yes

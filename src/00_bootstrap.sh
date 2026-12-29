@@ -121,6 +121,8 @@ WORKSPACE_HERMES_CONTEXT_MODE_DEFAULT="custom"
 WORKSPACE_HERMES_WEB_PROVIDER="ddgs"
 WORKSPACE_HERMES_DDGS_VERSION="9.15.0"
 WORKSPACE_HERMES_MAX_TOKENS_DEFAULT=512
+# NemoHermes stops the sandbox a few seconds after it finishes a backup.
+WORKSPACE_HERMES_RECREATE_MAX_GAP_SECONDS=120
 WORKSPACE_HERMES_REASONING_EFFORT_DEFAULT="none"
 WORKSPACE_HERMES_CLI_TOOLSETS_DEFAULT="terminal file web skills memory todo cronjob delegation"
 WORKSPACE_HERMES_CLI_TOOLSETS_DISABLED="browser code_execution vision video image_gen video_gen x_search tts context_engine session_search clarify homeassistant spotify yuanbao computer_use"
