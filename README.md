@@ -418,6 +418,10 @@ restricted OpenShell provider, and allows API access only to
 Todoist label `Hermes`; the skill preserves existing labels and adds `Hermes`
 whenever the agent creates or changes a task.
 
+Spark sets DuckDuckGo as the web search of Hermes. If you choose another one in
+Hermes, Spark keeps it. Hermes can also reach Tavily; other search services need
+their own OpenShell network rule. A recreated Hermes starts with DuckDuckGo again.
+
 OpenShell restricts each API bridge to Hermes. Spark also starts the Hermes model
 with at least 64K context, vLLM automatic tool calling, and the model-specific
 parser. Hermes output and active tool schemas are capped for responsive local

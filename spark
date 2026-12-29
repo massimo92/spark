@@ -12558,6 +12558,9 @@ workspace_hermes_sandbox_policy_ready() {
       any(.path == "/opt/hermes/.venv/bin/python*")) and
     ((.policy.network_policies["spark-hermes-ddg"].endpoints // []) |
       any(.host == "html.duckduckgo.com" and .port == 443 and .protocol == "rest")) and
+    ((.policy.network_policies["spark-tavily-api"].endpoints // []) |
+      any(.host == "api.tavily.com" and .port == 443 and .protocol == "rest" and
+        ([.rules[]?.allow.path] | contains(["/search", "/extract"])))) and
     ((.policy.network_policies["spark-hermes-pypi"].binaries // []) |
       any(.path == "/usr/local/bin/uv")) and
     ((.policy.network_policies["spark-hermes-pypi"].endpoints // []) |
@@ -12592,6 +12595,23 @@ workspace_reconcile_hermes_sandbox_policy() {
           rules: [
             {allow: {method: "POST", path: "/html/"}},
             {allow: {method: "POST", path: "/html/**"}}
+          ]
+        }]
+      }
+    | .network_policies["spark-tavily-api"] = {
+        name: "spark-tavily-api",
+        binaries: [
+          {path: "/usr/bin/python3*"},
+          {path: "/opt/hermes/.venv/bin/python*"}
+        ],
+        endpoints: [{
+          host: "api.tavily.com",
+          port: 443,
+          protocol: "rest",
+          enforcement: "enforce",
+          rules: [
+            {allow: {method: "POST", path: "/search"}},
+            {allow: {method: "POST", path: "/extract"}}
           ]
         }]
       }
@@ -12739,6 +12759,13 @@ workspace_hermes_web_plugin_ready() {
   [[ "$plugins" == *enabled*web-spark-ddgs* ]] || [[ "$plugins" == *web-spark-ddgs*enabled* ]]
 }
 
+# Hermes comes without a web search. Any other than the one that Spark sets is a
+# choice of the user, and Spark keeps it.
+workspace_hermes_web_chosen_by_user() {
+  jq -e '[.web.backend, .web.search_backend] | any((. // "ddgs") | . != "" and . != "ddgs")' \
+    <<< "$1" >/dev/null 2>&1
+}
+
 workspace_hermes_web_config_ready() {
   local backend search
   backend=$(nemohermes hermes config get --key web.backend --format json 2>/dev/null || true)
@@ -12750,6 +12777,11 @@ workspace_hermes_web_config_ready() {
 workspace_hermes_web_ready() {
   command -v nemohermes >/dev/null 2>&1 || return 1
   workspace_hermes_sandbox_policy_ready || return 1
+  # No real search here: it could use a paid quota.
+  if workspace_hermes_web_chosen_by_user "$(nemohermes hermes config get --format json 2>/dev/null)"; then
+    workspace_hermes_cli_toolsets_ready
+    return
+  fi
   workspace_hermes_web_plugin_ready || return 1
   workspace_hermes_cli_toolsets_ready || return 1
   workspace_hermes_web_config_ready || return 1
@@ -12759,8 +12791,12 @@ workspace_hermes_web_ready() {
 workspace_configure_hermes_web() {
   local current enabled disabled entries
   workspace_reconcile_hermes_sandbox_policy || return 1
-  workspace_install_hermes_ddg_plugin || return 1
   current=$(nemohermes hermes config get --format json 2>/dev/null) || return 1
+  if workspace_hermes_web_chosen_by_user "$current"; then
+    workspace_configure_hermes_cli_toolsets
+    return
+  fi
+  workspace_install_hermes_ddg_plugin || return 1
   enabled=$(printf '%s\n' "$current" | jq -c '((.plugins.enabled // []) + ["web-spark-ddgs"]) | unique') || return 1
   disabled=$(printf '%s\n' "$current" | jq -c '((.plugins.disabled // []) + ["web/ddgs"]) | unique') || return 1
   entries=$(printf '%s\n' "$current" | jq -c '(.plugins.entries // {}) + {"web-spark-ddgs": {"allow_tool_override": false}}') || return 1
@@ -14178,7 +14214,7 @@ workspace_setup_hermes() {
         return 0
       fi
       if ! workspace_configure_hermes_web; then
-        setup_fail "Could not configure Hermes DuckDuckGo web search"
+        setup_fail "Could not configure Hermes web search"
         return 0
       fi
       if ! workspace_hermes_session_delete_ready; then
@@ -15342,6 +15378,7 @@ workspace_repair() {
     err "Could not reconcile Hermes $(workspace_task_manager_label "$task_manager") access"
     return 1
   }
+  workspace_reconcile_hermes_sandbox_policy || warn "Could not update the network rules of Hermes"
   cmd_workspace_doctor --verbose
 }
 
@@ -17323,7 +17360,7 @@ cmd_workspace_doctor() {
   workspace_doctor_check "Hermes context fits the effective vLLM context" workspace_model_context_ready "$model"
   workspace_doctor_check "Hermes output and reasoning limits are configured" workspace_hermes_runtime_config_ready
   workspace_doctor_check "Hermes CLI uses the balanced local-model tool profile" workspace_hermes_cli_toolsets_ready
-  workspace_doctor_check "Hermes web search uses DuckDuckGo" workspace_hermes_web_ready
+  workspace_doctor_check "Hermes web search is ready" workspace_hermes_web_ready
   workspace_doctor_check "Hermes session store supports deletion" workspace_hermes_session_delete_ready
   if [[ "$task_manager" == "super-productivity" ]]; then
     workspace_doctor_check "Hermes reaches the Super Productivity API" workspace_hermes_super_productivity_api_ready

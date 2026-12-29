@@ -11466,6 +11466,28 @@ test_hermes_context_modes_follow_vllm_limit() {
   [[ "$max_ctx" == "262144" ]] && [[ "$custom_ctx" == "32768" ]] && [[ "$status" -ne 0 ]]
 }
 
+test_hermes_keeps_the_web_search_chosen_by_the_user() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local tmp fake_bin calls policy rc
+  tmp=$(mktemp -d); fake_bin="${tmp}/bin"; make_fake_bin "$fake_bin"
+  run() {
+    HOME="${tmp}/home" PATH="${fake_bin}:$PATH" FAKE_NEMOHERMES_FILE="${tmp}/nemo.log" \
+      FAKE_OPENSHELL_POLICY_BODY_FILE="${tmp}/policy.json" FAKE_HERMES_DDGS_SEARCH_EXIT=1 \
+      FAKE_HERMES_CONFIG_JSON="$1" bash -c 'source "$1"; "$2"' _ "$SPARK" "$2"
+  }
+  run '{"web":{"backend":"tavily","search_backend":"tavily"}}' workspace_configure_hermes_web &&
+    run '{"web":{"backend":"tavily"}}' workspace_hermes_web_ready; rc=$?
+  calls=$(cat "${tmp}/nemo.log"); policy=$(cat "${tmp}/policy.json")
+  [[ "$rc" == 0 && "$calls" != *ddgs* && "$calls" != *"--key web."* ]] || { rm -rf "$tmp"; return 1; }
+  jq -e '(.policy // .).network_policies["spark-tavily-api"].endpoints[0] |
+    .host == "api.tavily.com" and [.rules[].allow.path] == ["/search","/extract"]' <<< "$policy" >/dev/null || { rm -rf "$tmp"; return 1; }
+  # Without a choice, or with the one of Spark, DuckDuckGo must work.
+  for rc in '{}' '{"web":{"keyless_fallback":false}}' '{"web":{"search_backend":"ddgs"}}'; do
+    ! run "$rc" workspace_hermes_web_ready || { rm -rf "$tmp"; return 1; }
+  done
+  rm -rf "$tmp"
+}
+
 test_hermes_web_provider_is_ddgs() {
   local tmp fake_bin calls policy wrong=0
   tmp=$(mktemp -d); fake_bin="${tmp}/bin"; make_fake_bin "$fake_bin"
@@ -12697,6 +12719,7 @@ run_test "workspace bridge waits for delayed readiness" test_workspace_bridge_wa
 run_test "workspace dashboard proxy rewrites Host on loopback" test_workspace_dashboard_proxy_rewrites_host_on_loopback
 run_test "Hermes context modes follow vLLM limit" test_hermes_context_modes_follow_vllm_limit
 run_test "Hermes web provider is DDG" test_hermes_web_provider_is_ddgs
+run_test "Hermes keeps the web search chosen by the user" test_hermes_keeps_the_web_search_chosen_by_the_user
 run_test "Hermes session delete probe rolls back" test_hermes_session_delete_probe_is_rollback_safe
 run_test "workspace listener check allows OpenShell gateway bridge" test_workspace_listener_check_allows_only_openshell_gateway_bridge
 run_test "repair starts model with requested policy" test_repair_starts_model_with_requested_policy
