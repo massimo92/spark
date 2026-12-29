@@ -1900,7 +1900,31 @@ EOF
   info "Todoist credential is restricted to the Hermes OpenShell provider"
 }
 
+workspace_compose_service_image() {
+  awk -v service="$1" '
+    /^  [^ #]/ { current = $1 }
+    current == service ":" && /^    image:/ { print $2; exit }
+  ' "$WORKSPACE_COMPOSE_FILE" 2>/dev/null | tr -d "\"'"
+}
+
+# The Compose file says which images run. If someone changed one there, save it,
+# so Spark does not put the old version back when it writes the file again.
+workspace_sync_compose_images() {
+  local entry service key recorded image
+  [[ -f "$WORKSPACE_ENV_FILE" && -f "$WORKSPACE_COMPOSE_FILE" ]] || return 0
+  for entry in postgres:WORKSPACE_POSTGRES_IMAGE vikunja:WORKSPACE_VIKUNJA_IMAGE n8n:WORKSPACE_N8N_IMAGE; do
+    service="${entry%%:*}"
+    key="${entry#*:}"
+    image=$(workspace_compose_service_image "$service")
+    recorded=$(workspace_read_env "$key" 2>/dev/null || true)
+    [[ "$image" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ && "$image" != "$recorded" ]] || continue
+    workspace_set_env_key "$key" "$image" || return 1
+    info "Saved the ${service} image from the Compose file: ${image}"
+  done
+}
+
 workspace_write_files() {
+  workspace_sync_compose_images || return 1
   case "$(workspace_task_manager)" in
     super-productivity) workspace_write_files_super_productivity "$@" ;;
     todoist) workspace_write_files_todoist "$@" ;;
@@ -6060,6 +6084,7 @@ workspace_migrate_runtime_config() {
     workspace_remove_env_file_key "$WORKSPACE_ENV_FILE" HERMES_LITELLM_MODEL
     info "Migrated Hermes model configuration to HERMES_MODEL=main"
   fi
+  workspace_sync_compose_images || warn "Could not save the images from the Compose file"
   workspace_remove_legacy_human_passwords
   workspace_remove_legacy_smtp
   workspace_remove_transient_n8n_owner_config
@@ -6955,8 +6980,8 @@ workspace_compose_images_configured() {
   postgres_image=$(workspace_read_env WORKSPACE_POSTGRES_IMAGE 2>/dev/null || true)
   n8n_image=$(workspace_read_env WORKSPACE_N8N_IMAGE 2>/dev/null || true)
   [[ -n "$postgres_image" && -n "$n8n_image" ]] &&
-    grep -Fq "image: ${postgres_image}" "$WORKSPACE_COMPOSE_FILE" &&
-    grep -Fq "image: ${n8n_image}" "$WORKSPACE_COMPOSE_FILE" || return 1
+    [[ "$(workspace_compose_service_image postgres)" == "$postgres_image" ]] &&
+    [[ "$(workspace_compose_service_image n8n)" == "$n8n_image" ]] || return 1
   case "$(workspace_task_manager)" in
     super-productivity) image_keys="WORKSPACE_SUPERSYNC_IMAGE WORKSPACE_SUPER_PRODUCTIVITY_ELECTRON_IMAGE" ;;
     vikunja) image_keys="WORKSPACE_VIKUNJA_IMAGE" ;;

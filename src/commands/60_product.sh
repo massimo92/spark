@@ -305,6 +305,7 @@ cmd_update() {
 
   if [[ "$selected_all" -eq 1 || "$selected_postgres" -eq 1 || "$selected_task" -eq 1 || "$selected_n8n" -eq 1 ]]; then
     if [[ -f "$WORKSPACE_ENV_FILE" && -f "$WORKSPACE_COMPOSE_FILE" ]] && command -v docker >/dev/null 2>&1; then
+      workspace_sync_compose_images || warn "Could not save the images from the Compose file"
       postgres_image=$(workspace_read_env WORKSPACE_POSTGRES_IMAGE 2>/dev/null || true)
       task_manager=$(workspace_task_manager)
       task_label=$(workspace_task_manager_label "$task_manager")
