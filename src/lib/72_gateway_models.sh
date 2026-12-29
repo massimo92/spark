@@ -4,13 +4,10 @@
 # for deployment limits and features that can be changed at launch.
 gateway_model_client_info() {
   case "$1" in
-    vllm/Saren/Qwen3.8-Flash-Next-W4A16-AutoRound-hybrid)
-      printf '%s\n' '{"spark_dsh_compat":{"supportsDeveloperRole":false,"chatTemplateKwargs":{"preserve_thinking":true}}}'
-      ;;
     chatgpt/gpt-6-astra|chatgpt/gpt-6.1-sol|chatgpt/gpt-6-luna)
       local context=272000
       [[ "$1" != chatgpt/gpt-6.1-sol ]] || context=500000
-      printf '{"spark_context_window":%s,"max_input_tokens":%s,"supports_vision":true,"spark_reasoning_efforts":{"low":"low","medium":"medium","high":"high","xhigh":"xhigh","max":"max"},"spark_dsh_compat":{"supportsMaxOutputTokens":false}}\n' "$context" "$context"
+      printf '{"spark_context_window":%s,"max_input_tokens":%s,"supports_vision":true,"spark_reasoning_efforts":{"low":"low","medium":"medium","high":"high","xhigh":"xhigh","max":"max"}}\n' "$context" "$context"
       ;;
     *) printf '{}\n' ;;
   esac
@@ -82,10 +79,7 @@ gateway_vllm_template_reasoning() {
     ($distinct + $off) as $efforts |
     select(($distinct | length) > 0 and ($efforts | length) > 1) |
     [$efforts[] | select(.value == $probe.default) | .key] as $defaults |
-    {spark_reasoning_efforts:($efforts | map({key,value:(if .key == "off" then null else .key end)}) | from_entries),
-     spark_dsh_compat:{supportsDeveloperRole:false,thinkingFormat:"chat-template",
-       chatTemplateKwargs:{enable_thinking:{"$var":"thinking.enabled"},
-         reasoning_effort:{"$var":"thinking.effort",omitWhenOff:true}}}} +
+    {spark_reasoning_efforts:($efforts | map({key,value:(if .key == "off" then null else .key end)}) | from_entries)} +
     (if ($defaults | length) == 1 then {spark_default_reasoning_effort:$defaults[0]} else {} end)
   ' 2>/dev/null
 }

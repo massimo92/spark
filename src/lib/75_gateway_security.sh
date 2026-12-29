@@ -235,7 +235,6 @@ gateway_sync_locked() {
     running=1
     if [[ "$previous" == "$yaml" ]] && gateway_api_ready; then
       gateway_wait_ready && gateway_sync_clients && gateway_virtual_ensure && gateway_migration_cleanup || return 1
-      dsh_sync_after_gateway
       return 0
     fi
   fi
@@ -247,7 +246,6 @@ gateway_sync_locked() {
   fi
   if gateway_start_container && gateway_wait_ready && gateway_sync_clients && gateway_virtual_ensure; then
     gateway_migration_cleanup || return 1
-    dsh_sync_after_gateway
     return 0
   fi
   err 'Gateway update failed; restoring the previous rendered routes'
