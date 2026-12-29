@@ -12091,10 +12091,11 @@ test_workspace_recreate_hermes_saves_before_removing_and_resumes() {
     nemohermes() { case "$*" in
       *destroy*) note "$*"; current_container=""; printf "{\"sandboxes\":{}}\n" > "$HOME/.nemoclaw/sandboxes.json" ;;
       onboard*) note onboard; return "$onboard_rc" ;;
+      *"--key sessions.auto_prune --value false") note "keep old chats" ;;
     esac; }
     workspace_restore_hermes_state() { note "restore ${1##*/}"; return "$restore_rc"; }
     workspace_set_env_key() { :; }
-    workspace_configure_hermes_web() { note web; }
+    workspace_configure_hermes_web() { note web; return 1; }
     step() { note "-"; if workspace_recreate_hermes >/dev/null 2>&1; then note "rc 0"; else note "rc 1"; fi; }
     step
     commit_rc=0; step
@@ -12111,8 +12112,8 @@ test_workspace_recreate_hermes_saves_before_removing_and_resumes() {
   rm -rf "$tmp"
   expected=$'-\ncommit openshell-hermes-1\nrc 1
 -\ncommit openshell-hermes-1\nhermes destroy --yes --cleanup-gateway\nonboard\nrc 1\ndatabase kept
--\nonboard\nrestore 2026-12-29T09-24-59-865Z\nrc 1
--\nrestore 2026-12-29T09-24-59-865Z\nweb\nrc 0\nfinished\nnew database
+-\nonboard\nkeep old chats\nrestore 2026-12-29T09-24-59-865Z\nrc 1
+-\nkeep old chats\nrestore 2026-12-29T09-24-59-865Z\nweb\nrc 0\nfinished\nnew database
 -\nrc 1'
   [[ "$out" == "$expected" ]] || { printf '%s\n' "$out"; return 1; }
 }

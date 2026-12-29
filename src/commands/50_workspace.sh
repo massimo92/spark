@@ -4111,6 +4111,10 @@ workspace_recreate_hermes() {
     ) >>"$log" 2>&1 || { err "Could not create Hermes; run the same command again (log: ${log})"; return 1; }
   fi
 
+  # Hermes 0.21 deletes the chats that are idle for 90 days when it starts. Older
+  # releases kept them, so turn that off before old chats arrive.
+  nemohermes hermes config set --config-accept-new-path --key sessions.auto_prune --value false >>"$log" 2>&1 ||
+    { err "Could not turn off the Hermes chat clean-up; run the same command again (log: ${log})"; return 1; }
   workspace_restore_hermes_state "$backup" 2>>"$log" ||
     { err "Could not restore ${backup}; run the same command again (log: ${log})"; return 1; }
   rm -f "$pending"
