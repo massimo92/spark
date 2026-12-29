@@ -4209,8 +4209,9 @@ workspace_cleanup_abandoned_hermes_access() {
   local manager="$1" rule skill skill_dir failed=0 provider=""
   command -v openshell >/dev/null 2>&1 || return 1
   # Also for a NemoHermes install that is not migrated yet.
-  local WORKSPACE_HERMES_SANDBOX
-  WORKSPACE_HERMES_SANDBOX=$(workspace_hermes_active_sandbox)
+  local sandbox
+  sandbox=$(workspace_hermes_active_sandbox)
+  local WORKSPACE_HERMES_SANDBOX="$sandbox"
   case "$manager" in
     vikunja)
       rule=spark-vikunja-api

@@ -1070,7 +1070,7 @@ workspace_hermes_recreate() {
   docker stop "$container" >/dev/null 2>&1 || true
   saved="${WORKSPACE_DATA_DIR}/backups/hermes-home-$(date +%Y%m%d-%H%M%S)"
   workspace_hermes_export_home "$container" "$saved" ||
-    { err "Could not copy the Hermes data; nothing was changed"; return 1; }
+    { err "Could not copy the Hermes data; nothing was changed"; workspace_start_hermes_private_proxy || true; return 1; }
   info "Hermes data saved in ${saved}"
   workspace_hermes_delete_sandbox || { err "Could not remove the old Hermes sandbox"; return 1; }
   if workspace_hermes_create_with_home "$image" "$saved"; then
@@ -1249,23 +1249,27 @@ workspace_setup_hermes() {
   workspace_hermes_ensure_inference_provider && workspace_hermes_set_inference_route "$litellm_model" ||
     { setup_fail "Could not configure the Hermes model route"; return 0; }
   if workspace_hermes_legacy; then
-    workspace_hermes_migrate || { setup_fail "Could not migrate Hermes; NemoHermes keeps running"; return 0; }
+    workspace_hermes_migrate ||
+      { workspace_set_env_key HERMES_ONBOARD_STATUS manual
+        setup_fail "Could not migrate Hermes; NemoHermes keeps running"; return 0; }
   elif ! workspace_hermes_container_name >/dev/null; then
     workspace_hermes_build_image &&
       workspace_hermes_create_sandbox "$(workspace_hermes_image_tag)" &&
       workspace_start_hermes_private_proxy ||
-      { setup_fail "Could not create the Hermes sandbox"; return 0; }
+      { workspace_set_env_key HERMES_ONBOARD_STATUS manual
+        setup_fail "Hermes onboarding failed: could not create the sandbox"; return 0; }
   else
     workspace_start_hermes_private_proxy || { setup_fail "Could not start Hermes"; return 0; }
   fi
-  if workspace_hermes_apply_settings "$litellm_model" &&
-    workspace_configure_hermes_web &&
-    workspace_hermes_session_delete_ready; then
+  if ! workspace_hermes_apply_settings "$litellm_model" || ! workspace_configure_hermes_web; then
+    workspace_set_env_key HERMES_ONBOARD_STATUS manual
+    setup_fail "Hermes onboarding failed; run: spark ws repair"
+  elif ! workspace_hermes_session_delete_ready; then
+    workspace_set_env_key HERMES_ONBOARD_STATUS manual
+    setup_fail "Hermes session store does not support deletion"
+  else
     workspace_set_env_key HERMES_ONBOARD_STATUS configured
     info "Hermes ready with ${litellm_model}"
-  else
-    workspace_set_env_key HERMES_ONBOARD_STATUS manual
-    setup_fail "Could not configure Hermes; run: spark ws repair"
   fi
 }
 
