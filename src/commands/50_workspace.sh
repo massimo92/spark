@@ -3723,19 +3723,57 @@ workspace_hermes_cli_toolsets_ready() {
   done
 }
 
+# Compare the installed NemoClaw clone with the maintained release by commit date.
+# A clone without release tags reports the package.json version, which can be
+# higher than the maintained release even when its code is older.
+# Returns 0 when the maintained release is newer, 1 when it is not, 2 when unknown.
+workspace_nemohermes_clone_outdated() {
+  local clone="${HOME}/.nemoclaw/source" probe installed maintained
+  [[ -e "${clone}/.git" ]] && command -v git >/dev/null 2>&1 || return 2
+  installed=$(git -C "$clone" log -1 --format='%H %ct' 2>/dev/null) || return 2
+  probe=$(mktemp -d) || return 2
+  maintained=$(
+    git init -q --bare "$probe" 2>/dev/null &&
+      GIT_TERMINAL_PROMPT=0 git -C "$probe" fetch -q --depth 1 --filter=tree:0 \
+        "$NEMOCLAW_REPO_URL" "refs/tags/${NEMOCLAW_MAINTAINED_TAG}" 2>/dev/null &&
+      git -C "$probe" log -1 --format='%H %ct' FETCH_HEAD 2>/dev/null
+  ) || maintained=""
+  rm -rf "$probe"
+  [[ "$installed" =~ ^[0-9a-f]+\ [0-9]+$ && "$maintained" =~ ^[0-9a-f]+\ [0-9]+$ ]] || return 2
+  [[ "${installed% *}" != "${maintained% *}" ]] && (( ${maintained#* } > ${installed#* } ))
+}
+
+# Returns 0 when an update is available, 1 when there is none, 2 when unknown.
 workspace_nemohermes_update_available() {
-  local out
+  local out answer current latest clone_rc=0
   command -v nemohermes >/dev/null 2>&1 || return 1
   out=$(nemohermes update --check 2>/dev/null) || return 2
-  if [[ "$out" == *"Update available:"*"yes"* ]]; then
-    return 0
-  fi
-  [[ "$out" == *"Update available:"*"no"* ]] || return 2
-  return 1
+  answer=$(awk '/Update available:/ { print $NF; exit }' <<< "$out")
+  current=$(awk '/Current .* version:/ { print $NF; exit }' <<< "$out")
+  latest=$(awk '/Latest maintained version:/ { print $NF; exit }' <<< "$out")
+  [[ "$answer" != "yes" ]] || return 0
+  [[ "$answer" == "no" || "$answer" == "unknown" ]] || return 2
+  [[ "$answer" != "no" || "$current" != "$latest" ]] || return 1
+  # The versions differ, so NemoHermes compared numbers that may not be comparable.
+  workspace_nemohermes_clone_outdated || clone_rc=$?
+  [[ "$clone_rc" -ne 2 || "$answer" != "no" ]] || return 1
+  return "$clone_rc"
+}
+
+# Returns 0 when this NemoHermes version built the Hermes sandbox, 1 when another
+# version did, 2 when unknown.
+workspace_hermes_sandbox_current() {
+  local built current
+  built=$(jq -r '.sandboxes.hermes.nemoclawVersion // empty' \
+    "${HOME}/.nemoclaw/sandboxes.json" 2>/dev/null) || return 2
+  current=$(nemohermes --version 2>/dev/null | awk 'NR == 1 { print $NF }') || return 2
+  [[ -n "$built" && -n "$current" ]] || return 2
+  [[ "${built#v}" == "${current#v}" ]]
 }
 
 workspace_update_nemohermes_if_needed() {
-  local check_rc update_rc
+  local check_rc update_rc help flag log="${WORKSPACE_CONFIG_DIR}/nemohermes-update.log"
+  local -a flags=(--yes)
   command -v nemohermes >/dev/null 2>&1 || return 1
   if workspace_nemohermes_update_available; then
     :
@@ -3744,12 +3782,18 @@ workspace_update_nemohermes_if_needed() {
     [[ "$check_rc" -eq 1 ]] && return 0
     return 1
   fi
-  warn "Updating NemoHermes to the maintained release"
+  warn "Updating NemoHermes to the maintained release; this can take several minutes (log: ${log})"
+  # NemoHermes refuses to update when its own version check sees nothing newer.
+  help=$(nemohermes update --help 2>/dev/null || true)
+  for flag in --fresh --allow-downgrade; do
+    [[ "$help" != *"$flag"* ]] || flags+=("$flag")
+  done
+  mkdir -p "$WORKSPACE_CONFIG_DIR" && : > "$log" && chmod 600 "$log" || return 1
   if NEMOCLAW_AGENT=hermes \
     NEMOCLAW_NON_INTERACTIVE=1 \
     NEMOCLAW_YES=1 \
     NEMOCLAW_CONFIRM_LEGACY_MANAGED_RECREATE="${NEMOCLAW_CONFIRM_LEGACY_MANAGED_RECREATE:-[\"hermes\"]}" \
-    nemohermes update --yes >/dev/null 2>&1; then
+    nemohermes update "${flags[@]}" >"$log" 2>&1; then
     return 0
   else
     update_rc=$?

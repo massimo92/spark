@@ -78,7 +78,9 @@ cmd_models() {
   esac
 }
 
-nemohermes_rebuild_with_workspace_env() {
+# Export the workspace inference settings that NemoHermes needs to recreate the
+# sandbox. Call it in a subshell: it exports the gateway key.
+nemohermes_export_workspace_env() {
   local compatible_api_key base_url model configured_model dashboard_port policy_tier chat_ui_url
 
   compatible_api_key="${COMPATIBLE_API_KEY:-}"
@@ -129,7 +131,19 @@ nemohermes_rebuild_with_workspace_env() {
   [[ -n "$model" ]] && env_args+=("NEMOCLAW_MODEL=${model}")
   [[ -n "$chat_ui_url" ]] && env_args+=("CHAT_UI_URL=${chat_ui_url}")
 
-  (export COMPATIBLE_API_KEY="$compatible_api_key"; env "${env_args[@]}" nemohermes hermes rebuild "$@")
+  export COMPATIBLE_API_KEY="$compatible_api_key" "${env_args[@]}"
+}
+
+nemohermes_rebuild_with_workspace_env() {
+  (nemohermes_export_workspace_env || exit 1; nemohermes hermes rebuild "$@")
+}
+
+# Update NemoHermes first: a rebuild uses the Hermes version that the installed
+# NemoHermes pins. Its installer normally rebuilds the sandbox too.
+nemohermes_update_with_workspace_env() {
+  (nemohermes_export_workspace_env || exit 1; workspace_update_nemohermes_if_needed) || return 1
+  hash -r
+  workspace_hermes_sandbox_current || nemohermes_rebuild_with_workspace_env --yes
 }
 
 docker_image_update_available() {
@@ -201,7 +215,7 @@ cmd_update() {
   local postgres_image="" task_image="" n8n_image="" sp_sync_image=""
   local task_current_version="" task_latest_version="" task_update_kind=""
   local task_services=()
-  local nemohermes_update=0 nemohermes_status="" nemohermes_update_line=""
+  local nemohermes_update=0 nemohermes_check_rc=0 nemohermes_sandbox_rc=0
   local update_count=0 workspace_images_updated=0
   local dsh_update=0 dsh_refresh=0 dsh_current="" dsh_latest="" dsh_plugins="" dsh_image="" dsh_target="" updated_spark_path=""
 
@@ -358,11 +372,11 @@ cmd_update() {
 
   if [[ "$selected_all" -eq 1 || "$selected_nemohermes" -eq 1 ]]; then
     if command -v nemohermes >/dev/null 2>&1; then
-      nemohermes_status=$(NEMOCLAW_SANDBOX_NAME=hermes nemohermes update --check 2>/dev/null || true)
-      nemohermes_update_line=$(printf '%s\n' "$nemohermes_status" | grep -i 'Update available:.*yes' | head -1 || true)
-      if [[ -n "$nemohermes_update_line" ]]; then
+      workspace_nemohermes_update_available || nemohermes_check_rc=$?
+      workspace_hermes_sandbox_current || nemohermes_sandbox_rc=$?
+      if [[ "$nemohermes_check_rc" -eq 0 || "$nemohermes_sandbox_rc" -eq 1 ]]; then
         nemohermes_update=1
-      elif [[ -n "$nemohermes_status" ]]; then
+      elif [[ "$nemohermes_check_rc" -eq 1 ]]; then
         info "NemoHermes is up to date"
       else
         warn "Could not check latest NemoHermes version"
@@ -492,8 +506,9 @@ cmd_update() {
   fi
 
   if [[ "$nemohermes_update" -eq 1 ]] && confirm "Update NemoHermes sandbox?"; then
-    if nemohermes_rebuild_with_workspace_env; then
+    if nemohermes_update_with_workspace_env; then
       info "NemoHermes sandbox updated"
+      info "Reapply the Spark settings for Hermes: spark ws repair"
     else
       err "Failed to update NemoHermes sandbox"
       warn "NemoHermes rebuild used workspace inference env; if this sandbox points to an external provider, export its provider key and rerun"
