@@ -12221,6 +12221,66 @@ skill\nrestart'
   [[ "$out" == "$expected" ]] || { diff <(printf '%s\n' "$expected") <(printf '%s\n' "$out"); return 1; }
 }
 
+test_workspace_web_search_uses_tavily_with_a_key() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local tmp out key="tvly-dev-0123456789"
+  tmp=$(mktemp -d)
+  out=$(HOME="$tmp" bash -c '
+    source "$1"; test_token="$2"
+    exec 3>&1
+    search_rc=0 fake_provider=""
+    workspace_require_config() { :; }; workspace_hermes_running() { :; }
+    workspace_reconcile_hermes_sandbox_policy() { :; }; workspace_hermes_sandbox_policy_ready() { :; }
+    workspace_configure_hermes_cli_toolsets() { :; }; workspace_hermes_cli_toolsets_ready() { :; }
+    workspace_install_hermes_ddg_plugin() { printf "ddg plugin\n" >&3; return 1; }
+    workspace_openshell_providers_v2_enabled() { :; }
+    workspace_hermes_gateway_has_env() { [[ "$1" == TAVILY_API_KEY ]]; }
+    nemohermes() {
+      case "$*" in
+        *"config get --key web."*) printf "\"%s\"\n" "$fake_backend" ;;
+        *"config set"*"--key web.search_backend"*) fake_backend="${*: -1}"; printf "backend %s\n" "$fake_backend" >&3 ;;
+        *TavilyWebSearchProvider*) printf "search\n" >&3; return "$search_rc" ;;
+      esac
+    }
+    openshell() {
+      [[ "$*" != *"$test_token"* ]] || printf "LEAK " >&3
+      case "$*" in
+        "provider profile export "*) return 1 ;;
+        "provider profile import "*) grep -E "^binaries" "$5" >&3 ;;
+        "provider list -o json") printf "[]\n" ;;
+        "provider list") printf "spark-tavily  x  1\n" ;;
+        "provider create"*) [[ "${TAVILY_API_KEY:-}" == "$test_token" ]] && printf "%s\n" "$*" >&3 ;;
+        "policy update"*|"provider delete"*) printf "%s\n" "$*" >&3 ;;
+      esac
+    }
+    saved() { if [[ -s "$WORKSPACE_TAVILY_KEY_FILE" ]]; then printf "saved %s\n" "$(ls -l "$WORKSPACE_TAVILY_KEY_FILE" | cut -c1-10)"; else printf "no key\n"; fi; }
+    (workspace_web_search tavily <<< "wrong") >/dev/null 2>&1 || printf "refused "; saved
+    search_rc=1; workspace_web_search tavily <<< "$test_token" >/dev/null 2>&1 || printf "failed "; saved
+    search_rc=0; workspace_web_search tavily <<< "$test_token" > "$HOME/out"; grep -c "$test_token" "$HOME/out" || true; saved
+    workspace_hermes_web_ready && printf "ready\n"
+    fake_backend=ddgs; workspace_hermes_web_ready || printf "wrong backend\n"
+    workspace_web_search duckduckgo >/dev/null 2>&1 || true; saved
+  ' _ "$SPARK" "$key")
+  rm -rf "$tmp"
+  local connect="backend tavily
+binaries: [/opt/hermes/.venv/bin/python*, /usr/bin/python3*]
+provider create --name spark-tavily --type spark-tavily-v1 --credential TAVILY_API_KEY
+policy update hermes --add-endpoint api.tavily.com:443:read-write:rest:enforce --binary /opt/hermes/.venv/bin/python* --binary /usr/bin/python3* --rule-name spark-tavily-api --wait
+search"
+  local expected="refused no key
+${connect}
+failed no key
+${connect}
+0
+saved -rw-------
+ready
+wrong backend
+provider delete spark-tavily
+ddg plugin
+no key"
+  [[ "$out" == "$expected" ]] || { diff <(printf '%s\n' "$expected") <(printf '%s\n' "$out"); return 1; }
+}
+
 test_workspace_restores_hermes_state_into_new_sandbox() {
   local tmp dir out
   tmp=$(mktemp -d); dir=$(make_hermes_backup "$tmp")
@@ -12552,6 +12612,7 @@ run_test "workspace accepts the Tailscale Services that it hosts" test_workspace
 run_test "workspace start keeps its URLs when the Tailscale check fails" test_workspace_start_keeps_urls_when_tailscale_check_fails
 run_test "workspace detects OpenShell service forwards" test_workspace_detects_openshell_service_forwards
 run_test "Hermes gets API tokens through a provider profile" test_workspace_connects_hermes_api_with_a_provider_profile
+run_test "Hermes searches with Tavily when there is a key" test_workspace_web_search_uses_tavily_with_a_key
 run_test "Hermes state is restored into a new sandbox" test_workspace_restores_hermes_state_into_new_sandbox
 run_test "update rebuilds the sandbox only when another NemoHermes built it" test_update_rebuilds_sandbox_only_when_another_nemohermes_built_it
 run_test "update does not suggest NGC downgrade" test_update_does_not_suggest_ngc_downgrade
