@@ -6071,6 +6071,28 @@ test_workspace_hermes_runtime_uses_supported_config_writes() {
     [[ "$wrong" -ne 0 ]]
 }
 
+test_workspace_hermes_runtime_saves_the_model_context() {
+  local tmp out
+  tmp=$(mktemp -d)
+  out=$(HOME="$tmp" SPARK_BACKEND=vllm bash -c '
+    source "$1"
+    nemohermes() { :; }
+    workspace_configure_hermes_cli_toolsets() { :; }
+    workspace_main_model() { printf "m\n"; }
+    workspace_model_context_limit() { printf "131072\n"; }
+    workspace_set_env_key HERMES_MODEL main
+    workspace_set_env_key HERMES_CONTEXT_MODE max
+    workspace_set_env_key HERMES_CONTEXT_LENGTH 262144
+    workspace_set_env_key HERMES_MAX_TOKENS 512
+    workspace_set_env_key HERMES_REASONING_EFFORT none
+    workspace_configure_hermes_runtime || printf "failed "
+    workspace_read_env HERMES_CONTEXT_LENGTH
+    workspace_hermes_runtime_config_ready && printf "ready\n"
+  ' _ "$SPARK")
+  rm -rf "$tmp"
+  [[ "$out" == $'131072\nready' ]] || { printf '%s\n' "$out"; return 1; }
+}
+
 test_workspace_status_uses_tailscale_services_config() {
   local tmp fake_bin out calls
   tmp=$(mktemp -d); fake_bin="${tmp}/bin"; make_fake_bin "$fake_bin"
@@ -12757,6 +12779,7 @@ run_test "repair defaults to LiteLLM main model" test_repair_defaults_to_litellm
 run_test "repair restarts model without tool calling" test_repair_restarts_model_without_tool_calling
 run_test "repair model requires expected tool parser" test_repair_model_tool_calling_requires_expected_parser
 run_test "workspace Hermes runtime uses supported config writes" test_workspace_hermes_runtime_uses_supported_config_writes
+run_test "Hermes runtime saves the context of the model" test_workspace_hermes_runtime_saves_the_model_context
 run_test "workspace status uses Tailscale Services config" test_workspace_status_uses_tailscale_services_config
 run_test "workspace restores OpenShell Hermes container name" test_workspace_restores_openshell_hermes_name
 run_test "workspace setup --check does not write files" test_workspace_check_no_mutation

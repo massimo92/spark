@@ -12520,6 +12520,7 @@ workspace_configure_hermes_runtime() {
   nemohermes hermes config set --config-accept-new-path --key model.max_tokens --value "$max_tokens" >/dev/null 2>&1 &&
     nemohermes hermes config set --config-accept-new-path --key model.context_length --value "$context" >/dev/null 2>&1 &&
     nemohermes hermes config set --config-accept-new-path --key agent.reasoning_effort --value "$reasoning" >/dev/null 2>&1 &&
+    workspace_set_env_key HERMES_CONTEXT_LENGTH "$context" &&
     workspace_configure_hermes_cli_toolsets
 }
 
