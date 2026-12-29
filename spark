@@ -13482,8 +13482,82 @@ workspace_hermes_vikunja_api_ready() {
     >/dev/null 2>&1
 }
 
+# OpenShell gives a stored token to a sandbox only when a provider profile names
+# the host that may receive it. Releases without profiles use the generic type.
+workspace_hermes_provider_type() {
+  local type="${1}-v1" key="$2" host="$3" port="$4" dir
+  if ! openshell provider profile export "$type" >/dev/null 2>&1; then
+    dir=$(mktemp -d) || return 1
+    cat > "${dir}/profile.yaml" <<EOF
+id: ${type}
+display_name: ${1}
+description: API access for the Spark workspace
+category: other
+credentials:
+  - name: api_token
+    env_vars: [${key}]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+endpoints:
+  - host: ${host}
+    port: ${port}
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+binaries: [/usr/bin/curl]
+inference_capable: false
+EOF
+    openshell provider profile import --file "${dir}/profile.yaml" >/dev/null 2>&1 || type=generic
+    rm -rf "$dir"
+  fi
+  printf '%s\n' "$type"
+}
+
+# Lets Hermes call one API: its token, its network rule, and its skill.
+workspace_connect_hermes_api() {
+  local provider="$1" key="$2" token="$3" host="$4" port="$5" rule="$6" install_skill="$7"
+  local type current attached=0
+  workspace_openshell_providers_v2_enabled \
+    || openshell settings set --global --key providers_v2_enabled --value true --yes >/dev/null 2>&1 \
+    || return 1
+  type=$(workspace_hermes_provider_type "$provider" "$key" "$host" "$port") || return 1
+  current=$(openshell provider list -o json 2>/dev/null |
+    jq -r --arg name "$provider" '[.[]? | select(.name == $name) | .type][0] // empty') || return 1
+  ! openshell sandbox provider list hermes 2>/dev/null | grep -Eq "^${provider}[[:space:]]" || attached=1
+  if [[ -n "$current" && "$current" != "$type" ]]; then
+    # The type of a provider cannot change.
+    [[ "$attached" == "0" ]] ||
+      openshell sandbox provider detach hermes "$provider" >/dev/null 2>&1 || return 1
+    openshell provider delete "$provider" >/dev/null 2>&1 || return 1
+    current="" attached=0
+  fi
+  (
+    export "${key}=${token}"
+    if [[ -n "$current" ]]; then
+      openshell provider update "$provider" --credential "$key"
+    else
+      openshell provider create --name "$provider" --type "$type" --credential "$key"
+    fi
+  ) >/dev/null 2>&1 || return 1
+  [[ "$attached" == "1" ]] ||
+    openshell sandbox provider attach hermes "$provider" >/dev/null 2>&1 || return 1
+  openshell policy update hermes \
+    --add-endpoint "${host}:${port}:read-write:rest:enforce" \
+    --binary /usr/bin/curl --rule-name "$rule" --wait >/dev/null 2>&1 \
+    || return 1
+  "$install_skill" || return 1
+  [[ "$attached" == "1" ]] || workspace_restart_hermes_sandbox
+}
+
+# A gateway restart is not enough for a new token: the process that starts the
+# gateway keeps the environment that the sandbox had when it started.
+workspace_restart_hermes_sandbox() {
+  workspace_pause_hermes_private_proxy && workspace_start_hermes_private_proxy
+}
+
 workspace_setup_hermes_vikunja_access() {
-  local token attached=0 attempt attempts="${SPARK_WORKSPACE_HERMES_API_ATTEMPTS:-10}"
+  local token attempt attempts="${SPARK_WORKSPACE_HERMES_API_ATTEMPTS:-10}"
   [[ "$attempts" =~ ^[1-9][0-9]*$ ]] || attempts=10
   command -v jq >/dev/null 2>&1 || return 1
   command -v openshell >/dev/null 2>&1 || return 1
@@ -13493,31 +13567,8 @@ workspace_setup_hermes_vikunja_access() {
   [[ "$(workspace_read_env VIKUNJA_HERMES_API_STATUS 2>/dev/null || true)" == "verified" ]] || return 1
   [[ "$(workspace_read_env VIKUNJA_HERMES_PROJECT_ACCESS_STATUS 2>/dev/null || true)" == "verified" ]] || return 1
   workspace_start_hermes_vikunja_proxy || return 1
-  workspace_openshell_providers_v2_enabled \
-    || openshell settings set --global --key providers_v2_enabled --value true --yes >/dev/null 2>&1 \
-    || return 1
-  if workspace_hermes_vikunja_provider_exists; then
-    VIKUNJA_API_TOKEN="$token" openshell provider update "$WORKSPACE_HERMES_VIKUNJA_PROVIDER" \
-      --credential VIKUNJA_API_TOKEN >/dev/null 2>&1 || return 1
-  else
-    VIKUNJA_API_TOKEN="$token" openshell provider create \
-      --name "$WORKSPACE_HERMES_VIKUNJA_PROVIDER" --type generic \
-      --credential VIKUNJA_API_TOKEN >/dev/null 2>&1 || return 1
-  fi
-  if workspace_hermes_vikunja_provider_attached; then
-    attached=1
-  else
-    openshell sandbox provider attach hermes "$WORKSPACE_HERMES_VIKUNJA_PROVIDER" >/dev/null 2>&1 \
-      || return 1
-  fi
-  openshell policy update hermes \
-    --add-endpoint host.openshell.internal:3456:read-write:rest:enforce \
-    --binary /usr/bin/curl --rule-name spark-vikunja-api --wait >/dev/null 2>&1 \
-    || return 1
-  workspace_install_hermes_vikunja_skill || return 1
-  [[ "$attached" == "1" ]] \
-    || nemohermes hermes gateway restart --quiet >/dev/null 2>&1 \
-    || return 1
+  workspace_connect_hermes_api "$WORKSPACE_HERMES_VIKUNJA_PROVIDER" VIKUNJA_API_TOKEN "$token" \
+    host.openshell.internal 3456 spark-vikunja-api workspace_install_hermes_vikunja_skill || return 1
   for ((attempt = 1; attempt <= attempts; attempt++)); do
     workspace_hermes_vikunja_api_ready && {
       info "Hermes Vikunja API access verified as ${WORKSPACE_VIKUNJA_HERMES_BOT_USERNAME}"
@@ -13780,7 +13831,7 @@ workspace_hermes_todoist_api_ready() {
 }
 
 workspace_setup_hermes_todoist_access() {
-  local token attached=0 attempt attempts="${SPARK_WORKSPACE_HERMES_API_ATTEMPTS:-10}"
+  local token attempt attempts="${SPARK_WORKSPACE_HERMES_API_ATTEMPTS:-10}"
   [[ "$attempts" =~ ^[1-9][0-9]*$ ]] || attempts=10
   command -v jq >/dev/null 2>&1 || return 1
   command -v openshell >/dev/null 2>&1 || return 1
@@ -13788,31 +13839,8 @@ workspace_setup_hermes_todoist_access() {
   token=$(workspace_read_env TODOIST_API_TOKEN 2>/dev/null || true)
   [[ -n "$token" ]] || return 1
   workspace_set_env_key TODOIST_API_STATUS pending
-  workspace_openshell_providers_v2_enabled \
-    || openshell settings set --global --key providers_v2_enabled --value true --yes >/dev/null 2>&1 \
-    || return 1
-  if workspace_hermes_todoist_provider_exists; then
-    TODOIST_API_TOKEN="$token" openshell provider update "$WORKSPACE_HERMES_TODOIST_PROVIDER" \
-      --credential TODOIST_API_TOKEN >/dev/null 2>&1 || return 1
-  else
-    TODOIST_API_TOKEN="$token" openshell provider create \
-      --name "$WORKSPACE_HERMES_TODOIST_PROVIDER" --type generic \
-      --credential TODOIST_API_TOKEN >/dev/null 2>&1 || return 1
-  fi
-  if workspace_hermes_todoist_provider_attached; then
-    attached=1
-  else
-    openshell sandbox provider attach hermes "$WORKSPACE_HERMES_TODOIST_PROVIDER" >/dev/null 2>&1 \
-      || return 1
-  fi
-  openshell policy update hermes \
-    --add-endpoint api.todoist.com:443:read-write:rest:enforce \
-    --binary /usr/bin/curl --rule-name spark-todoist-api --wait >/dev/null 2>&1 \
-    || return 1
-  workspace_install_hermes_todoist_skill || return 1
-  [[ "$attached" == "1" ]] \
-    || nemohermes hermes gateway restart --quiet >/dev/null 2>&1 \
-    || return 1
+  workspace_connect_hermes_api "$WORKSPACE_HERMES_TODOIST_PROVIDER" TODOIST_API_TOKEN "$token" \
+    api.todoist.com 443 spark-todoist-api workspace_install_hermes_todoist_skill || return 1
   workspace_set_env_key TODOIST_API_STATUS verified
   for ((attempt = 1; attempt <= attempts; attempt++)); do
     if workspace_hermes_todoist_access_ready && workspace_ensure_hermes_todoist_label; then

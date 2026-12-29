@@ -1109,10 +1109,12 @@ case "$args" in
     exit "${FAKE_OPENSHELL_SETTINGS_EXIT:-0}" ;;
   "provider list -o json")
     if [[ "${FAKE_OPENSHELL_PROVIDER_EXISTS:-1}" == "1" ]]; then
-      printf '[{"name":"spark-vikunja","type":"generic","credential_keys":["VIKUNJA_API_TOKEN"]}]\n'
+      printf '[{"name":"spark-vikunja","type":"spark-vikunja-v1","credential_keys":["VIKUNJA_API_TOKEN"]}]\n'
     else
       printf '[]\n'
     fi ;;
+  provider\ profile\ export*)
+    [[ "${FAKE_OPENSHELL_PROVIDER_EXISTS:-1}" == "1" ]] ;;
   provider\ create*|provider\ update*)
     exit "${FAKE_OPENSHELL_PROVIDER_EXIT:-0}" ;;
   "sandbox provider list hermes")
@@ -6349,7 +6351,8 @@ test_workspace_setup_writes_compose_names() {
     [[ "$docker_calls" == *"--name spark-hermes-vikunja-proxy"* ]] &&
     [[ "$docker_calls" == *"172.19.0.1 3456 127.0.0.1 3456"* ]] &&
     [[ "$openshell_calls" == *"settings set --global --key providers_v2_enabled --value true --yes"* ]] &&
-    [[ "$openshell_calls" == *"provider create --name spark-vikunja --type generic --credential VIKUNJA_API_TOKEN"* ]] &&
+    [[ "$openshell_calls" == *"provider profile import --file "* ]] &&
+    [[ "$openshell_calls" == *"provider create --name spark-vikunja --type spark-vikunja-v1 --credential VIKUNJA_API_TOKEN"* ]] &&
     [[ "$openshell_calls" == *"sandbox provider attach hermes spark-vikunja"* ]] &&
     [[ "$openshell_calls" == *"policy update hermes --add-endpoint host.openshell.internal:3456:read-write:rest:enforce --binary /usr/bin/curl --rule-name spark-vikunja-api --wait"* ]] &&
     [[ "$openshell_calls" != *"vk_auto_hermes"* ]] &&
@@ -12209,6 +12212,60 @@ test_workspace_detects_openshell_service_forwards() {
   [[ "$out" == "both one" ]]
 }
 
+test_workspace_connects_hermes_api_with_a_provider_profile() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local out expected
+  out=$(bash -c '
+    source "$1"
+    fake_type="" fake_attached="" has_profile=0 import_rc=0
+    workspace_openshell_providers_v2_enabled() { :; }
+    workspace_restart_hermes_sandbox() { printf "restart\n" >&3; }
+    skill() { printf "skill\n" >&3; }
+    openshell() {
+      case "$*" in
+        "provider profile export "*) [[ "$has_profile" == 1 ]]; return ;;
+        "provider list"*) [[ -z "$fake_type" ]] || printf "[{\"name\":\"spark-todoist\",\"type\":\"%s\"}]\n" "$fake_type"; return 0 ;;
+        "sandbox provider list"*) [[ -z "$fake_attached" ]] || printf "spark-todoist  x  1\n"; return 0 ;;
+        "provider profile import "*)
+          printf "import %s\n" "$(grep -E "^id:|host:|port:|env_vars:" "$5" | tr -s " \n" " ")" >&3
+          return "$import_rc" ;;
+      esac
+      [[ "$*" != *secret* ]] || printf "LEAK " >&3
+      printf "%s token=%s\n" "$*" "${TODOIST_API_TOKEN:-}" >&3
+    }
+    connect() { printf -- "-\n" >&3; workspace_connect_hermes_api spark-todoist TODOIST_API_TOKEN secret api.todoist.com 443 rule skill || printf "failed\n" >&3; }
+    exec 3>&1
+    connect
+    fake_type=generic fake_attached=1 has_profile=1; connect
+    fake_type=spark-todoist-v1; connect
+    fake_type="" fake_attached="" has_profile=0 import_rc=1; connect
+  ' _ "$SPARK")
+  expected=$'-
+import id: spark-todoist-v1 env_vars: [TODOIST_API_TOKEN] - host: api.todoist.com port: 443 
+provider create --name spark-todoist --type spark-todoist-v1 --credential TODOIST_API_TOKEN token=secret
+sandbox provider attach hermes spark-todoist token=
+policy update hermes --add-endpoint api.todoist.com:443:read-write:rest:enforce --binary /usr/bin/curl --rule-name rule --wait token=
+skill\nrestart
+-
+sandbox provider detach hermes spark-todoist token=
+provider delete spark-todoist token=
+provider create --name spark-todoist --type spark-todoist-v1 --credential TODOIST_API_TOKEN token=secret
+sandbox provider attach hermes spark-todoist token=
+policy update hermes --add-endpoint api.todoist.com:443:read-write:rest:enforce --binary /usr/bin/curl --rule-name rule --wait token=
+skill\nrestart
+-
+provider update spark-todoist --credential TODOIST_API_TOKEN token=secret
+policy update hermes --add-endpoint api.todoist.com:443:read-write:rest:enforce --binary /usr/bin/curl --rule-name rule --wait token=
+skill
+-
+import id: spark-todoist-v1 env_vars: [TODOIST_API_TOKEN] - host: api.todoist.com port: 443 
+provider create --name spark-todoist --type generic --credential TODOIST_API_TOKEN token=secret
+sandbox provider attach hermes spark-todoist token=
+policy update hermes --add-endpoint api.todoist.com:443:read-write:rest:enforce --binary /usr/bin/curl --rule-name rule --wait token=
+skill\nrestart'
+  [[ "$out" == "$expected" ]] || { diff <(printf '%s\n' "$expected") <(printf '%s\n' "$out"); return 1; }
+}
+
 test_workspace_restores_hermes_state_into_new_sandbox() {
   local tmp dir out
   tmp=$(mktemp -d); dir=$(make_hermes_backup "$tmp")
@@ -12539,6 +12596,7 @@ run_test "workspace finds the Hermes container of new OpenShell releases" test_w
 run_test "workspace accepts the Tailscale Services that it hosts" test_workspace_accepts_tailscale_services_hosted_here
 run_test "workspace start keeps its URLs when the Tailscale check fails" test_workspace_start_keeps_urls_when_tailscale_check_fails
 run_test "workspace detects OpenShell service forwards" test_workspace_detects_openshell_service_forwards
+run_test "Hermes gets API tokens through a provider profile" test_workspace_connects_hermes_api_with_a_provider_profile
 run_test "Hermes state is restored into a new sandbox" test_workspace_restores_hermes_state_into_new_sandbox
 run_test "update rebuilds the sandbox only when another NemoHermes built it" test_update_rebuilds_sandbox_only_when_another_nemohermes_built_it
 run_test "update does not suggest NGC downgrade" test_update_does_not_suggest_ngc_downgrade
