@@ -11741,6 +11741,8 @@ workspace_remove_transient_n8n_owner_config() {
 }
 
 workspace_clear_public_urls() {
+  # A start or repair must not erase a configured access because of a failed check.
+  [[ "${SPARK_WORKSPACE_KEEP_URLS:-0}" != "1" ]] || return 0
   workspace_set_env_key WORKSPACE_TAILSCALE_MODE manual
   workspace_set_env_key N8N_URL ""
   workspace_set_env_key HERMES_URL ""
@@ -13183,7 +13185,9 @@ workspace_recreate_hermes() {
     warn "Chats of the old dashboard are not imported; they stay in ${backup}/dashboard-home"
   workspace_set_env_key HERMES_ONBOARD_STATUS configured
   nemohermes hermes gateway restart --quiet >>"$log" 2>&1 || return 1
-  workspace_configure_hermes_web || { err "Could not configure Hermes DuckDuckGo web search"; return 1; }
+  # The check needs a real answer from DuckDuckGo, which can block the machine
+  # for a time. That must not stop the rest of the repair.
+  workspace_configure_hermes_web || warn "Hermes web search does not work now; check it later with: spark ws doctor"
 }
 
 workspace_nemohermes_maintained_release() {
@@ -15133,7 +15137,7 @@ workspace_start() {
   if workspace_tailscale_services_configured; then
     info "Tailscale workspace access configured"
   elif [[ -n "$tailnet" ]]; then
-    workspace_configure_tailscale "$tailnet" 0 abort 1
+    SPARK_WORKSPACE_KEEP_URLS=1 workspace_configure_tailscale "$tailnet" 0 abort 1
     [[ ${#SETUP_FAILED[@]} -eq 0 ]] || rc=1
   else
     warn "Tailscale workspace access unavailable"
@@ -16176,11 +16180,24 @@ workspace_urls_configured() {
   fi
 }
 
+# Linux need not resolve the Tailscale Services that the machine itself hosts, so
+# try the approved service address too, with certificate verification on.
 workspace_http_ready() {
-  local url="$1"
+  local url="$1" host ip
   command -v curl >/dev/null 2>&1 || return 1
   curl -fsS --max-time 3 "$url" >/dev/null 2>&1 ||
-    curl -4 -fsS --max-time 3 "$url" >/dev/null 2>&1
+    curl -4 -fsS --max-time 3 "$url" >/dev/null 2>&1 && return 0
+  host="${url#https://}"; host="${host%%/*}"
+  [[ "$url" == https://* && "$host" == *.ts.net ]] || return 1
+  ip=$(workspace_tailscale_hosted_service_ip "${host%%.*}") || return 1
+  curl --noproxy '*' --resolve "${host}:443:${ip}" -fsS --max-time 3 "$url" >/dev/null 2>&1
+}
+
+workspace_tailscale_hosted_service_ip() {
+  workspace_tailscale_status_json 2>/dev/null | jq -er --arg svc "svc:$1" '
+    [.Self.CapMap["service-host"][]? | objects | .[$svc][]? | strings |
+      select(test("^[0-9]+([.][0-9]+){3}$"))] | first // empty
+  ' 2>/dev/null
 }
 
 workspace_vikunja_http_ready() {
@@ -16470,9 +16487,11 @@ workspace_tailscale_service_registered_in_json() {
   tcp_port="tcp:${port}"
   if command -v jq >/dev/null 2>&1; then
     printf '%s\n' "$json" | jq -e --arg cap "$cap" --arg svc "$svc" --arg port "$tcp_port" '
-      (.Self.CapMap[$cap] // [])
-      | map(select(.Name == $svc and ((.Ports // []) | index($port))))
-      | length > 0
+      ((.Self.CapMap[$cap] // [])
+        | map(select(.Name == $svc and ((.Ports // []) | index($port))))
+        | length > 0) or
+      # The services that this machine is approved to host, with their addresses.
+      any(.Self.CapMap["service-host"][]? | objects; has($svc))
     ' >/dev/null 2>&1
     return $?
   fi
@@ -16855,7 +16874,8 @@ workspace_hermes_container_name() {
   if [[ -z "$containers" ]]; then
     containers=$(docker ps -a --filter name=hermes --format '{{.Names}}' 2>/dev/null || true)
   fi
-  printf '%s\n' "$containers" | grep -E "^(${WORKSPACE_HERMES_CONTAINER}|openshell-hermes-)" | head -n 1
+  # OpenShell with workspaces names it openshell-<workspace>--hermes-<id>.
+  printf '%s\n' "$containers" | grep -E "^(${WORKSPACE_HERMES_CONTAINER}|openshell-([a-z0-9_.-]+--)?hermes-)" | head -n 1
 }
 
 workspace_hermes_mcp_config_drift_detected() {
@@ -16874,6 +16894,9 @@ workspace_hermes_mcp_config_consistent() {
 workspace_hermes_forwards_ready() {
   local out
   command -v openshell >/dev/null 2>&1 || return 1
+  # NemoHermes now runs "openshell forward service", which the list omits.
+  pgrep -f "forward service hermes .*--target-port ${WORKSPACE_HERMES_PORT} " >/dev/null 2>&1 &&
+    pgrep -f "forward service hermes .*--target-port ${WORKSPACE_HERMES_LOCAL_PORT} " >/dev/null 2>&1 && return 0
   out=$(openshell forward list 2>/dev/null || true)
   grep -E "hermes[[:space:]]+127[.]0[.]0[.]1[[:space:]]+${WORKSPACE_HERMES_PORT}.*running" <<< "$out" >/dev/null &&
     grep -E "hermes[[:space:]]+127[.]0[.]0[.]1[[:space:]]+${WORKSPACE_HERMES_LOCAL_PORT}.*running" <<< "$out" >/dev/null
