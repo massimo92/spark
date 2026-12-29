@@ -2980,14 +2980,16 @@ test_alias_capture_replays_image_env_and_operational_overrides() {
 }
 
 test_vllm_launch_paths_are_centralized() {
-  local runtime dashboard docker_builds
+  local runtime dashboard docker_builds backend_body alias_body
   runtime="${ROOT_DIR}/src/commands/10_runtime.sh"
   dashboard="${ROOT_DIR}/src/commands/20_dashboard.sh"
   docker_builds=$(grep -c 'docker_cmd=(docker run -d' "$runtime")
+  # Not "grep | grep -q": with pipefail, the early exit of the second one can
+  # make the first one fail.
+  backend_body=$(grep -A320 '^run_backend_vllm()' "$runtime") || return 1
+  alias_body=$(grep -A80 '^cmd_alias_run()' "$runtime") || return 1
 
-  [[ "$docker_builds" -eq 1 ]] &&
-    grep -A320 '^run_backend_vllm()' "$runtime" | grep -q 'build_launch' &&
-    grep -A80 '^cmd_alias_run()' "$runtime" | grep -q 'run_backend_vllm' &&
+  [[ "$docker_builds" -eq 1 && "$backend_body" == *build_launch* && "$alias_body" == *run_backend_vllm* ]] &&
     ! grep -q 'docker run' "$dashboard"
 }
 
