@@ -3775,11 +3775,22 @@ workspace_hermes_sandbox_current() {
   [[ "${built#v}" == "${current#v}" ]]
 }
 
+# The NemoClaw installer rejects executable directories that the group can write.
+# With umask 002, the Ubuntu default, nvm and Spark create them that way.
+workspace_secure_nemoclaw_dirs() {
+  local dir nvm="${NVM_DIR:-${HOME}/.nvm}"
+  for dir in "${HOME}/.local" "${HOME}/.local/bin" "${HOME}/.npm-global" "${HOME}"/.npm-global/{bin,lib,lib/node_modules} \
+    "$nvm" "${nvm}/versions" "${nvm}/versions/node" "${nvm}"/versions/node/v*{,/bin,/lib,/lib/node_modules}; do
+    [[ ! -d "$dir" || -L "$dir" || ! -O "$dir" ]] || chmod g-w,o-w "$dir" || return 1
+  done
+}
+
 # NemoHermes and its installer refuse the maintained release when the installed
 # version number is higher. The installer accepts it when it is named explicitly,
 # but "nemohermes update" drops that setting, so call the installer directly.
-workspace_install_nemohermes_release() {
-  local out latest
+workspace_install_nemohermes_release() (
+  umask 022
+  workspace_secure_nemoclaw_dirs || return 1
   out=$(nemohermes update --check 2>/dev/null) || return 1
   if [[ "$(workspace_nemohermes_check_value "Update available:" "$out")" == "yes" ]]; then
     nemohermes update --yes
@@ -3789,7 +3800,7 @@ workspace_install_nemohermes_release() {
   [[ "$latest" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || return 1
   curl -fsSL --proto '=https' --proto-redir '=https' "$NEMOCLAW_INSTALLER_URL" |
     NEMOCLAW_INSTALL_TAG="v${latest}" bash
-}
+)
 
 workspace_update_nemohermes_if_needed() {
   local check_rc update_rc log="${WORKSPACE_CONFIG_DIR}/nemohermes-update.log"
@@ -4792,6 +4803,7 @@ workspace_setup_hermes() {
     setup_fail "NemoHermes not installed"
   else
     warn "Installing NemoClaw/Hermes"
+    workspace_secure_nemoclaw_dirs || warn "Could not restrict the NemoClaw executable directories"
     TMPDIR=/tmp \
       NEMOCLAW_AGENT=hermes \
       NEMOCLAW_NON_INTERACTIVE=1 \
@@ -4812,7 +4824,7 @@ workspace_setup_hermes() {
       NEMOCLAW_POLICY_MODE=suggested \
       COMPATIBLE_API_KEY="$(gateway_managed_client_key)" \
       CHAT_UI_URL="$hermes_url" \
-      bash -c 'curl -fsSL https://www.nvidia.com/nemoclaw.sh | bash' || true
+      bash -c 'umask 022; curl -fsSL https://www.nvidia.com/nemoclaw.sh | bash' || true
     if command -v nemohermes >/dev/null 2>&1 && workspace_start_hermes_gateway_proxy; then
       workspace_setup_hermes "$model" "$tailnet" "$check_only"
     else
