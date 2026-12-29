@@ -1,4 +1,4 @@
-# --- Workspace setup: task manager + n8n + Hermes/NemoClaw behind Tailscale ---
+# --- Workspace setup: task manager + n8n + Hermes behind Tailscale ---
 
 WORKSPACE_VIKUNJA_HERMES_BOT_USERNAME="${WORKSPACE_VIKUNJA_HERMES_BOT_USERNAME:-bot-hermes}"
 WORKSPACE_TASK_MANAGER_SERVICE="${WORKSPACE_TASK_MANAGER_SERVICE:-tasks}"
@@ -3292,7 +3292,13 @@ workspace_configure_tailscale() {
     : > "$vikunja_log"
   fi
   workspace_tailscale_serve_launch_bg "svc:n8n" "http://127.0.0.1:${WORKSPACE_N8N_PORT}" "$n8n_status" "$n8n_log"
-  workspace_tailscale_serve_launch_bg "svc:hermes" "http://127.0.0.1:${WORKSPACE_HERMES_TAILSCALE_PROXY_PORT}" "$hermes_status" "$hermes_log"
+  if workspace_hermes_publishable; then
+    workspace_tailscale_serve_launch_bg "svc:hermes" "http://127.0.0.1:$(workspace_hermes_serve_port)" "$hermes_status" "$hermes_log"
+  else
+    tailscale serve clear svc:hermes >/dev/null 2>&1 || true
+    printf '0\n' > "$hermes_status"
+    : > "$hermes_log"
+  fi
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     if [[ -s "$vikunja_status" && -s "$n8n_status" && -s "$hermes_status" ]]; then
       vikunja_rc=$(cat "$vikunja_status" 2>/dev/null || echo 1)
@@ -3352,7 +3358,7 @@ workspace_configure_tailscale() {
         printf "    Configure manually:\n"
         workspace_task_manager_hosted && printf "    tailscale serve --bg --service=svc:%s --https=443 --yes http://127.0.0.1:%s\n" "$WORKSPACE_TASK_MANAGER_SERVICE" "$WORKSPACE_VIKUNJA_PORT"
         printf "    tailscale serve --bg --service=svc:n8n --https=443 --yes http://127.0.0.1:%s\n" "$WORKSPACE_N8N_PORT"
-        printf "    tailscale serve --bg --service=svc:hermes --https=443 --yes http://127.0.0.1:%s\n" "$WORKSPACE_HERMES_TAILSCALE_PROXY_PORT"
+        printf "    tailscale serve --bg --service=svc:hermes --https=443 --yes http://127.0.0.1:%s\n" "$(workspace_hermes_serve_port)"
         printf "    The host may need tag-based identity and admin approval in Tailscale Services.\n"
         return 0
       fi
@@ -3410,812 +3416,8 @@ workspace_configure_tailscale() {
     printf "    Configure manually:\n"
     workspace_task_manager_hosted && printf "    tailscale serve --bg --service=svc:%s --https=443 --yes http://127.0.0.1:%s\n" "$WORKSPACE_TASK_MANAGER_SERVICE" "$WORKSPACE_VIKUNJA_PORT"
     printf "    tailscale serve --bg --service=svc:n8n --https=443 --yes http://127.0.0.1:%s\n" "$WORKSPACE_N8N_PORT"
-    printf "    tailscale serve --bg --service=svc:hermes --https=443 --yes http://127.0.0.1:%s\n" "$WORKSPACE_HERMES_TAILSCALE_PROXY_PORT"
+    printf "    tailscale serve --bg --service=svc:hermes --https=443 --yes http://127.0.0.1:%s\n" "$(workspace_hermes_serve_port)"
     printf "    The host may need tag-based identity and admin approval in Tailscale Services.\n"
-  fi
-}
-
-workspace_hermes_config_ready() {
-  local litellm_model="$1" configured_model="" expected_model="" onboard_status=""
-  configured_model=$(workspace_read_env HERMES_MODEL 2>/dev/null || true)
-  expected_model=$(workspace_litellm_model_name "$litellm_model")
-  onboard_status=$(workspace_read_env HERMES_ONBOARD_STATUS 2>/dev/null || true)
-  [[ "$configured_model" == "$expected_model" ]] || return 1
-  [[ "$onboard_status" == "configured" || "$onboard_status" == "manual" ]] || return 1
-  workspace_hermes_running || return 1
-  workspace_start_hermes_private_proxy || return 1
-  workspace_hermes_nemoclaw_configured || return 1
-  workspace_hermes_doctor_ready || return 1
-  workspace_hermes_inference_route_ready || return 1
-  workspace_hermes_config_model_ready "$litellm_model" || return 1
-  workspace_hermes_dashboard_url_ready || return 1
-  workspace_hermes_runtime_config_ready || return 1
-  workspace_hermes_cli_toolsets_ready || return 1
-  workspace_hermes_web_ready || return 1
-  workspace_hermes_session_delete_ready || return 1
-}
-
-workspace_hermes_runtime_config_ready() {
-  local max_tokens context reasoning model max_len
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  max_tokens=$(workspace_read_env HERMES_MAX_TOKENS 2>/dev/null || true)
-  context=$(workspace_read_env HERMES_CONTEXT_LENGTH 2>/dev/null || true)
-  reasoning=$(workspace_read_env HERMES_REASONING_EFFORT 2>/dev/null || true)
-  [[ "$max_tokens" =~ ^[1-9][0-9]*$ ]] || return 1
-  [[ "$context" =~ ^[1-9][0-9]*$ ]] || return 1
-  if [[ "$BACKEND" == "vllm" ]]; then
-    model=$(workspace_read_env HERMES_MODEL 2>/dev/null || true)
-    [[ "$model" == "main" ]] && model=$(workspace_main_model 2>/dev/null || true)
-    max_len=$(workspace_model_context_limit "$model" 2>/dev/null || true)
-    [[ "$max_len" =~ ^[1-9][0-9]*$ && "$context" -le "$max_len" ]] || return 1
-  fi
-  [[ "$reasoning" == "none" ]] || return 1
-  nemohermes hermes exec --no-tty --timeout 20 -- sh -lc '
-    file=/sandbox/.hermes/config.yaml max="$1" context="$2" reasoning="$3"
-    grep -Eq "^[[:space:]]+max_tokens: ${max}$" "$file" &&
-      grep -Eq "^[[:space:]]+context_length: ${context}$" "$file" &&
-      grep -Eq "^[[:space:]]+reasoning_effort: ${reasoning}$" "$file"
-  ' spark-hermes-config "$max_tokens" "$context" "$reasoning" >/dev/null 2>&1
-}
-
-workspace_configure_hermes_runtime() {
-  local physical_model="${1:-}" max_tokens context reasoning model expected_context
-  max_tokens=$(workspace_read_env HERMES_MAX_TOKENS 2>/dev/null || true)
-  context=$(workspace_read_env HERMES_CONTEXT_LENGTH 2>/dev/null || true)
-  reasoning=$(workspace_read_env HERMES_REASONING_EFFORT 2>/dev/null || true)
-  [[ "$max_tokens" =~ ^[1-9][0-9]*$ ]] || max_tokens="$WORKSPACE_HERMES_MAX_TOKENS_DEFAULT"
-  if [[ "$BACKEND" == "vllm" ]]; then
-    model="$physical_model"
-    [[ -n "$model" ]] || model=$(workspace_read_env HERMES_MODEL 2>/dev/null || true)
-    [[ "$model" == "main" ]] && model=$(workspace_main_model 2>/dev/null || true)
-    expected_context=$(workspace_hermes_context_for_model "$model" 2>/dev/null || true)
-    [[ "$expected_context" =~ ^[1-9][0-9]*$ ]] || return 1
-    context="$expected_context"
-  else
-    [[ "$context" =~ ^[1-9][0-9]*$ ]] || context="$WORKSPACE_HERMES_CONTEXT_DEFAULT"
-  fi
-  [[ "$reasoning" == "none" ]] || reasoning="$WORKSPACE_HERMES_REASONING_EFFORT_DEFAULT"
-  nemohermes hermes config set --config-accept-new-path --key model.max_tokens --value "$max_tokens" >/dev/null 2>&1 &&
-    nemohermes hermes config set --config-accept-new-path --key model.context_length --value "$context" >/dev/null 2>&1 &&
-    nemohermes hermes config set --config-accept-new-path --key agent.reasoning_effort --value "$reasoning" >/dev/null 2>&1 &&
-    workspace_set_env_key HERMES_CONTEXT_LENGTH "$context" &&
-    workspace_configure_hermes_cli_toolsets
-}
-
-workspace_hermes_python_binary() {
-  local binary
-  binary=$(nemohermes hermes exec --no-tty --timeout 20 -- sh -lc 'command -v python3 || command -v python' 2>/dev/null | tail -n 1 || true)
-  [[ "$binary" == /* ]] || return 1
-  printf '%s\n' "$binary"
-}
-
-workspace_hermes_sandbox_policy_ready() {
-  local policy
-  command -v jq >/dev/null 2>&1 || return 1
-  command -v openshell >/dev/null 2>&1 || return 1
-  policy=$(openshell policy get hermes --base -o json 2>/dev/null) || return 1
-  printf '%s\n' "$policy" | jq -e '
-    ((.policy.filesystem_policy.read_write // []) | index("/var/tmp")) != null and
-    ((.policy.network_policies["spark-hermes-ddg"].binaries // []) |
-      any(.path == "/usr/bin/python3*")) and
-    ((.policy.network_policies["spark-hermes-ddg"].binaries // []) |
-      any(.path == "/opt/hermes/.venv/bin/python*")) and
-    ((.policy.network_policies["spark-hermes-ddg"].endpoints // []) |
-      any(.host == "html.duckduckgo.com" and .port == 443 and .protocol == "rest")) and
-    ((.policy.network_policies["spark-tavily-api"].endpoints // []) |
-      any(.host == "api.tavily.com" and .port == 443 and .protocol == "rest" and
-        ([.rules[]?.allow.path] | contains(["/search", "/extract"])))) and
-    ((.policy.network_policies["spark-hermes-pypi"].binaries // []) |
-      any(.path == "/usr/local/bin/uv")) and
-    ((.policy.network_policies["spark-hermes-pypi"].endpoints // []) |
-      any(.host == "pypi.org" and .port == 443 and .protocol == "rest")) and
-    ((.policy.network_policies["spark-hermes-pypi"].endpoints // []) |
-      any(.host == "files.pythonhosted.org" and .port == 443 and .protocol == "rest"))
-  ' >/dev/null 2>&1
-}
-
-workspace_reconcile_hermes_sandbox_policy() {
-  local policy_file rc=0
-  command -v jq >/dev/null 2>&1 || return 1
-  command -v openshell >/dev/null 2>&1 || return 1
-  workspace_hermes_sandbox_policy_ready && return 0
-  policy_file=$(mktemp "${TMPDIR:-/tmp}/spark-hermes-policy.XXXXXX") || return 1
-  if ! openshell policy get hermes --base -o json 2>/dev/null | jq '
-    .policy
-    | .filesystem_policy.read_write =
-        (((.filesystem_policy.read_write // []) + ["/var/tmp"]) | unique)
-    | .network_policies = (.network_policies // {})
-    | .network_policies["spark-hermes-ddg"] = {
-        name: "spark-hermes-ddg",
-        binaries: [
-          {path: "/usr/bin/python3*"},
-          {path: "/opt/hermes/.venv/bin/python*"}
-        ],
-        endpoints: [{
-          host: "html.duckduckgo.com",
-          port: 443,
-          protocol: "rest",
-          enforcement: "enforce",
-          rules: [
-            {allow: {method: "POST", path: "/html/"}},
-            {allow: {method: "POST", path: "/html/**"}}
-          ]
-        }]
-      }
-    | .network_policies["spark-tavily-api"] = {
-        name: "spark-tavily-api",
-        binaries: [
-          {path: "/usr/bin/python3*"},
-          {path: "/opt/hermes/.venv/bin/python*"}
-        ],
-        endpoints: [{
-          host: "api.tavily.com",
-          port: 443,
-          protocol: "rest",
-          enforcement: "enforce",
-          rules: [
-            {allow: {method: "POST", path: "/search"}},
-            {allow: {method: "POST", path: "/extract"}}
-          ]
-        }]
-      }
-    | .network_policies["spark-hermes-pypi"] = {
-        name: "spark-hermes-pypi",
-        binaries: [{path: "/usr/local/bin/uv"}],
-        endpoints: [
-          {
-            host: "pypi.org",
-            port: 443,
-            protocol: "rest",
-            enforcement: "enforce",
-            rules: [{allow: {method: "GET", path: "/simple/**"}}]
-          },
-          {
-            host: "files.pythonhosted.org",
-            port: 443,
-            protocol: "rest",
-            enforcement: "enforce",
-            rules: [{allow: {method: "GET", path: "/**"}}]
-          }
-        ]
-      }
-  ' > "$policy_file"; then
-    rc=1
-  elif ! openshell policy set hermes --policy "$policy_file" --wait >/dev/null 2>&1; then
-    rc=1
-  fi
-  rm -f "$policy_file"
-  [[ "$rc" -eq 0 ]] && workspace_hermes_sandbox_policy_ready
-}
-
-workspace_hermes_ddg_package_ready() {
-  local binary
-  binary=$(workspace_hermes_python_binary) || return 1
-  nemohermes hermes exec --no-tty --timeout 20 -- "$binary" -c '
-import importlib.metadata
-import sys
-sys.path.insert(0, "/sandbox/.hermes/plugins/web-spark-ddgs/vendor")
-import ddgs
-raise SystemExit(0 if importlib.metadata.version("ddgs") == sys.argv[1] else 1)
-  ' "$WORKSPACE_HERMES_DDGS_VERSION" >/dev/null 2>&1
-}
-
-workspace_install_hermes_ddg_plugin() {
-  local plugin_dir="/sandbox/.hermes/plugins/web-spark-ddgs" plugin_code plugin_manifest
-  plugin_code='from pathlib import Path
-import sys
-
-vendor = str(Path(__file__).parent / "vendor")
-if vendor not in sys.path:
-    sys.path.insert(0, vendor)
-
-from ddgs import DDGS
-import plugins.web.ddgs.provider as upstream
-
-
-def _duckduckgo_search(query, safe_limit):
-    results = []
-    with DDGS(timeout=10) as client:
-        for index, hit in enumerate(
-            client.text(query, max_results=safe_limit, backend="duckduckgo")
-        ):
-            if index >= safe_limit:
-                break
-            results.append({
-                "title": str(hit.get("title", "")),
-                "url": str(hit.get("href") or hit.get("url") or ""),
-                "description": str(hit.get("body", "")),
-                "position": index + 1,
-            })
-    return results
-
-
-def register(ctx):
-    upstream._run_ddgs_search = _duckduckgo_search
-    ctx.register_web_search_provider(upstream.DDGSWebSearchProvider())'
-  plugin_manifest='name: web-spark-ddgs
-version: 1.0.0
-description: Spark-managed DuckDuckGo provider for NemoClaw
-author: Spark
-manifest_version: 1
-kind: backend
-provides_web_providers:
-  - ddgs'
-  nemohermes hermes exec --no-tty --timeout 20 -- sh -c '
-    set -eu
-    mkdir -p "$1"
-    printf "%s\n" "$2" > "$1/__init__.py"
-    printf "%s\n" "$3" > "$1/plugin.yaml"
-  ' spark-hermes-ddg-plugin "$plugin_dir" "$plugin_code" "$plugin_manifest" >/dev/null 2>&1 || return 1
-  if ! workspace_hermes_ddg_package_ready; then
-    nemohermes hermes exec --no-tty --timeout 300 -- \
-      /usr/local/bin/uv pip install --link-mode copy \
-        --target "${plugin_dir}/vendor" --upgrade \
-        "ddgs==${WORKSPACE_HERMES_DDGS_VERSION}" >/dev/null 2>&1 || return 1
-  fi
-  workspace_hermes_ddg_package_ready
-}
-
-workspace_hermes_ddg_search_ready() {
-  local binary
-  binary=$(workspace_hermes_python_binary) || return 1
-  nemohermes hermes exec --no-tty --timeout 30 -- "$binary" -c '
-import sys
-sys.path.insert(0, "/sandbox/.hermes/plugins/web-spark-ddgs/vendor")
-from ddgs import DDGS
-results = DDGS(timeout=10).text(
-    "Spark web search readiness",
-    max_results=1,
-    backend="duckduckgo",
-)
-raise SystemExit(0 if results else 1)
-  ' >/dev/null 2>&1
-}
-
-workspace_hermes_session_delete_ready() {
-  local binary
-  binary=$(workspace_hermes_python_binary) || return 1
-  nemohermes hermes exec --no-tty --timeout 20 -- "$binary" -c '
-import sqlite3
-import time
-import uuid
-
-probe = "spark-doctor-delete-probe-" + uuid.uuid4().hex
-conn = sqlite3.connect("/sandbox/.hermes/state.db", isolation_level=None, timeout=5)
-conn.execute("PRAGMA foreign_keys=ON")
-try:
-    conn.execute("BEGIN IMMEDIATE")
-    conn.execute(
-        "INSERT INTO sessions(id, source, started_at) VALUES (?, ?, ?)",
-        (probe, "spark-doctor", time.time()),
-    )
-    conn.execute("DELETE FROM sessions WHERE id = ?", (probe,))
-finally:
-    conn.rollback()
-    conn.close()
-  ' >/dev/null 2>&1
-}
-
-workspace_hermes_web_plugin_ready() {
-  local plugins
-  plugins=$(NO_COLOR=1 nemohermes hermes exec --no-tty --timeout 20 -- \
-    hermes plugins list --plain --no-bundled 2>/dev/null || true)
-  [[ "$plugins" == *enabled*web-spark-ddgs* ]] || [[ "$plugins" == *web-spark-ddgs*enabled* ]]
-}
-
-# Hermes comes without a web search. Any other than the one that Spark sets is a
-# choice of the user, and Spark keeps it.
-workspace_hermes_web_chosen_by_user() {
-  jq -e '[.web.backend, .web.search_backend] | any((. // "ddgs") | . != "" and . != "ddgs")' \
-    <<< "$1" >/dev/null 2>&1
-}
-
-workspace_hermes_web_config_ready() {
-  local backend search
-  backend=$(nemohermes hermes config get --key web.backend --format json 2>/dev/null || true)
-  search=$(nemohermes hermes config get --key web.search_backend --format json 2>/dev/null || true)
-  [[ "$backend" == '"ddgs"' || "$backend" == "ddgs" ]] &&
-    [[ "$search" == '"ddgs"' || "$search" == "ddgs" ]]
-}
-
-workspace_hermes_web_ready() {
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  workspace_hermes_sandbox_policy_ready || return 1
-  # No real search here: it could use a paid quota.
-  if workspace_hermes_web_chosen_by_user "$(nemohermes hermes config get --format json 2>/dev/null)"; then
-    workspace_hermes_cli_toolsets_ready
-    return
-  fi
-  workspace_hermes_web_plugin_ready || return 1
-  workspace_hermes_cli_toolsets_ready || return 1
-  workspace_hermes_web_config_ready || return 1
-  workspace_hermes_ddg_search_ready
-}
-
-workspace_hermes_tavily_key_stored() {
-  openshell provider list 2>/dev/null | grep -Eq "^${WORKSPACE_HERMES_TAVILY_PROVIDER}[[:space:]]"
-}
-
-# OpenShell keeps the key outside Hermes, so a recreated Hermes can use it too.
-workspace_configure_hermes_tavily() {
-  openshell sandbox provider list hermes 2>/dev/null | grep -Eq "^${WORKSPACE_HERMES_TAVILY_PROVIDER}[[:space:]]" ||
-    openshell sandbox provider attach hermes "$WORKSPACE_HERMES_TAVILY_PROVIDER" >/dev/null 2>&1 || return 1
-  if ! workspace_hermes_gateway_has_env TAVILY_API_KEY; then
-    warn "Restarting Hermes so that it gets TAVILY_API_KEY"
-    workspace_restart_hermes_sandbox && workspace_hermes_gateway_has_env TAVILY_API_KEY || return 1
-  fi
-  # Last, because Spark does not change a web search that is already chosen.
-  workspace_configure_hermes_cli_toolsets &&
-    nemohermes hermes config set --config-accept-new-path --key web.backend --value tavily >/dev/null 2>&1 &&
-    nemohermes hermes config set --config-accept-new-path --key web.search_backend --value tavily >/dev/null 2>&1 &&
-    nemohermes hermes gateway restart --quiet >/dev/null 2>&1 &&
-    NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes connect --probe-only >/dev/null 2>&1 &&
-    info "Hermes searches the web with Tavily"
-}
-
-workspace_configure_hermes_web() {
-  local current enabled disabled entries
-  workspace_reconcile_hermes_sandbox_policy || return 1
-  current=$(nemohermes hermes config get --format json 2>/dev/null) || return 1
-  if workspace_hermes_web_chosen_by_user "$current"; then
-    workspace_configure_hermes_cli_toolsets
-    return
-  fi
-  if workspace_hermes_tavily_key_stored; then
-    workspace_configure_hermes_tavily
-    return
-  fi
-  workspace_install_hermes_ddg_plugin || return 1
-  enabled=$(printf '%s\n' "$current" | jq -c '((.plugins.enabled // []) + ["web-spark-ddgs"]) | unique') || return 1
-  disabled=$(printf '%s\n' "$current" | jq -c '((.plugins.disabled // []) + ["web/ddgs"]) | unique') || return 1
-  entries=$(printf '%s\n' "$current" | jq -c '(.plugins.entries // {}) + {"web-spark-ddgs": {"allow_tool_override": false}}') || return 1
-  nemohermes hermes config set --config-accept-new-path --key plugins.enabled --value "$enabled" >/dev/null 2>&1 &&
-    nemohermes hermes config set --config-accept-new-path --key plugins.disabled --value "$disabled" >/dev/null 2>&1 &&
-    nemohermes hermes config set --config-accept-new-path --key plugins.entries --value "$entries" >/dev/null 2>&1 &&
-    nemohermes hermes config set --config-accept-new-path --key web.backend --value ddgs >/dev/null 2>&1 &&
-    nemohermes hermes config set --config-accept-new-path --key web.search_backend --value ddgs >/dev/null 2>&1 &&
-    workspace_configure_hermes_cli_toolsets &&
-    nemohermes hermes gateway restart --quiet >/dev/null 2>&1 &&
-    NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes connect --probe-only >/dev/null 2>&1 &&
-    workspace_hermes_ddg_search_ready
-}
-
-workspace_configure_hermes_cli_toolsets() {
-  local current toolsets
-  current=$(nemohermes hermes config get --format json 2>/dev/null) || return 1
-  toolsets=$(printf '%s\n' "$current" | jq -c \
-    --arg enabled "$WORKSPACE_HERMES_CLI_TOOLSETS_DEFAULT" \
-    --arg disabled "$WORKSPACE_HERMES_CLI_TOOLSETS_DISABLED" '
-      ($disabled | split(" ")) as $off
-      | ((.platform_toolsets.cli // []) + ($enabled | split(" ")) | unique)
-      | map(. as $tool | select(($off | index($tool)) == null))
-    ' 2>/dev/null) || return 1
-  nemohermes hermes config set --config-accept-new-path --key platform_toolsets.cli --value "$toolsets" >/dev/null 2>&1
-}
-
-workspace_hermes_cli_toolsets_ready() {
-  local out tool
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  out=$(nemohermes hermes exec --no-tty --timeout 20 -- env NO_COLOR=1 hermes tools list --platform cli 2>/dev/null) || return 1
-  for tool in $WORKSPACE_HERMES_CLI_TOOLSETS_DEFAULT; do
-    grep -Eq "enabled[[:space:]]+${tool}([[:space:]]|$)" <<< "$out" || return 1
-  done
-  for tool in $WORKSPACE_HERMES_CLI_TOOLSETS_DISABLED; do
-    grep -Eq "disabled[[:space:]]+${tool}([[:space:]]|$)" <<< "$out" || return 1
-  done
-}
-
-# Compare the installed NemoClaw clone with the maintained release by commit date.
-# A clone without release tags reports the package.json version, which can be
-# higher than the maintained release even when its code is older.
-# Returns 0 when the maintained release is newer, 1 when it is not, 2 when unknown.
-workspace_nemohermes_clone_outdated() {
-  local clone="${HOME}/.nemoclaw/source" probe installed maintained
-  [[ -e "${clone}/.git" ]] && command -v git >/dev/null 2>&1 || return 2
-  installed=$(git -C "$clone" log -1 --format='%H %ct' 2>/dev/null) || return 2
-  probe=$(mktemp -d) || return 2
-  maintained=$(
-    git init -q --bare "$probe" 2>/dev/null &&
-      GIT_TERMINAL_PROMPT=0 git -C "$probe" fetch -q --depth 1 --filter=tree:0 \
-        "$NEMOCLAW_REPO_URL" "refs/tags/${NEMOCLAW_MAINTAINED_TAG}" 2>/dev/null &&
-      git -C "$probe" log -1 --format='%H %ct' FETCH_HEAD 2>/dev/null
-  ) || maintained=""
-  rm -rf "$probe"
-  [[ "$installed" =~ ^[0-9a-f]+\ [0-9]+$ && "$maintained" =~ ^[0-9a-f]+\ [0-9]+$ ]] || return 2
-  [[ "${installed% *}" != "${maintained% *}" ]] && (( ${maintained#* } > ${installed#* } ))
-}
-
-workspace_nemohermes_check_value() {
-  awk -v label="$1" '$0 ~ label { print $NF; exit }' <<< "$2"
-}
-
-# Returns 0 when an update is available, 1 when there is none, 2 when unknown.
-workspace_nemohermes_update_available() {
-  local out answer current latest clone_rc=0
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  out=$(nemohermes update --check 2>/dev/null) || return 2
-  answer=$(workspace_nemohermes_check_value "Update available:" "$out")
-  current=$(workspace_nemohermes_check_value "Current .* version:" "$out")
-  latest=$(workspace_nemohermes_check_value "Latest maintained version:" "$out")
-  [[ "$answer" != "yes" ]] || return 0
-  [[ "$answer" == "no" || "$answer" == "unknown" ]] || return 2
-  [[ "$answer" != "no" || "$current" != "$latest" ]] || return 1
-  # The versions differ, so NemoHermes compared numbers that may not be comparable.
-  workspace_nemohermes_clone_outdated || clone_rc=$?
-  [[ "$clone_rc" -ne 2 || "$answer" != "no" ]] || return 1
-  return "$clone_rc"
-}
-
-# Returns 0 when this NemoHermes version built the Hermes sandbox, 1 when another
-# version did, 2 when unknown.
-workspace_hermes_sandbox_current() {
-  local built current
-  built=$(jq -r '.sandboxes.hermes.nemoclawVersion // empty' \
-    "${HOME}/.nemoclaw/sandboxes.json" 2>/dev/null) || return 2
-  current=$(nemohermes --version 2>/dev/null | awk 'NR == 1 { print $NF }') || return 2
-  [[ -n "$built" && -n "$current" ]] || return 2
-  [[ "${built#v}" == "${current#v}" ]]
-}
-
-# The NemoClaw installer rejects executable directories that the group can write.
-# With umask 002, the Ubuntu default, nvm and Spark create them that way.
-workspace_secure_nemoclaw_dirs() {
-  local dir nvm="${NVM_DIR:-${HOME}/.nvm}"
-  for dir in "${HOME}/.local" "${HOME}/.local/bin" "${HOME}/.npm-global" "${HOME}"/.npm-global/{bin,lib,lib/node_modules} \
-    "$nvm" "${nvm}/versions" "${nvm}/versions/node" "${nvm}"/versions/node/v*{,/bin,/lib,/lib/node_modules}; do
-    [[ ! -d "$dir" || -L "$dir" || ! -O "$dir" ]] || chmod g-w,o-w "$dir" || return 1
-  done
-}
-
-# NemoHermes and its installer refuse the maintained release when the installed
-# version number is higher. The installer accepts it when it is named explicitly,
-# but "nemohermes update" drops that setting, so call the installer directly.
-workspace_install_nemohermes_release() (
-  umask 022
-  workspace_secure_nemoclaw_dirs || return 1
-  out=$(nemohermes update --check 2>/dev/null) || return 1
-  if [[ "$(workspace_nemohermes_check_value "Update available:" "$out")" == "yes" ]]; then
-    nemohermes update --yes
-    return $?
-  fi
-  latest=$(workspace_nemohermes_check_value "Latest maintained version:" "$out")
-  [[ "$latest" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || return 1
-  curl -fsSL --proto '=https' --proto-redir '=https' "$NEMOCLAW_INSTALLER_URL" |
-    NEMOCLAW_INSTALL_TAG="v${latest}" bash
-)
-
-workspace_update_nemohermes_if_needed() {
-  local check_rc update_rc log="${WORKSPACE_CONFIG_DIR}/nemohermes-update.log"
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  if workspace_nemohermes_update_available; then
-    :
-  else
-    check_rc=$?
-    [[ "$check_rc" -eq 1 ]] && return 0
-    return 1
-  fi
-  workspace_start_hermes_for_update || return 1
-  warn "Updating NemoHermes to the maintained release; this can take several minutes (log: ${log})"
-  mkdir -p "$WORKSPACE_CONFIG_DIR" && : > "$log" && chmod 600 "$log" || return 1
-  if NEMOCLAW_AGENT=hermes \
-    NEMOCLAW_NON_INTERACTIVE=1 \
-    NEMOCLAW_YES=1 \
-    NEMOCLAW_CONFIRM_LEGACY_MANAGED_RECREATE="${NEMOCLAW_CONFIRM_LEGACY_MANAGED_RECREATE:-[\"hermes\"]}" \
-    workspace_install_nemohermes_release >"$log" 2>&1; then
-    return 0
-  else
-    update_rc=$?
-  fi
-  if workspace_nemohermes_update_available; then
-    return "$update_rc"
-  else
-    check_rc=$?
-    # The installer replaces the CLI before it backs up the sandbox, so for an
-    # existing sandbox the CLI version alone does not prove that it finished.
-    if [[ "$check_rc" -eq 1 ]] && { workspace_hermes_sandbox_current ||
-      ! jq -e '.sandboxes.hermes' "${HOME}/.nemoclaw/sandboxes.json" >/dev/null 2>&1; }; then
-      warn "NemoHermes update reported an error, but the maintained release is installed"
-      return 0
-    fi
-  fi
-  return "$update_rc"
-}
-
-# An OpenShell upgrade can renew the gateway CA. The client certificate that the
-# CLI registered for the gateway is a copy, so register the gateway again.
-workspace_refresh_openshell_client_cert() {
-  local tls="${XDG_STATE_HOME:-${HOME}/.local/state}/nemoclaw/openshell-docker-gateway/tls"
-  local registered="${XDG_CONFIG_HOME:-${HOME}/.config}/openshell/gateways/nemoclaw" endpoint saved
-  [[ -f "${tls}/ca.crt" && -f "${registered}/mtls/ca.crt" ]] || return 0
-  cmp -s "${tls}/ca.crt" "${registered}/mtls/ca.crt" && return 0
-  endpoint=$(jq -r '.gateway_endpoint // empty' "${registered}/metadata.json" 2>/dev/null) || return 1
-  [[ "$endpoint" == https://127.0.0.1:* ]] || return 1
-  warn "Renewing the OpenShell client certificate"
-  saved=$(mktemp -d) && cp -Rp "$registered" "${saved}/nemoclaw" || return 1
-  if openshell gateway remove nemoclaw >/dev/null 2>&1 &&
-    OPENSHELL_LOCAL_TLS_DIR="$tls" openshell gateway add "$endpoint" --local --name nemoclaw >/dev/null 2>&1 &&
-    cmp -s "${tls}/ca.crt" "${registered}/mtls/ca.crt"; then
-    rm -rf "$saved"
-    return 0
-  fi
-  [[ -d "$registered" ]] || cp -Rp "${saved}/nemoclaw" "$registered"
-  rm -rf "$saved"
-  return 1
-}
-
-# NemoHermes backs up the sandbox over SSH before it upgrades OpenShell, so
-# Hermes must be running. Do not update NemoHermes when it cannot start.
-workspace_start_hermes_for_update() {
-  local container attempt attempts="${SPARK_WORKSPACE_HERMES_START_ATTEMPTS:-30}"
-  container=$(workspace_hermes_container_name 2>/dev/null || true)
-  [[ -n "$container" ]] || return 0
-  workspace_hermes_running_container_name >/dev/null && return 0
-  workspace_refresh_openshell_client_cert || warn "Could not renew the OpenShell client certificate"
-  warn "Starting Hermes so that NemoHermes can back it up"
-  NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes start >/dev/null 2>&1 || true
-  for ((attempt = 1; attempt <= attempts; attempt++)); do
-    workspace_hermes_running_container_name >/dev/null && return 0
-    sleep 1
-  done
-  err "Hermes is stopped and could not start, so it cannot be backed up; NemoHermes was not updated"
-  printf "    To create it again from its last backup, run:\n"
-  printf "    spark ws repair --recreate-hermes\n"
-  return 1
-}
-
-# Print the newest Hermes backup when it is complete, its databases are intact
-# and it holds the last state of the container.
-workspace_hermes_recreate_backup() {
-  local container="$1" root="${HOME}/.nemoclaw/rebuild-backups/hermes" dir="" candidate finished age db
-  for candidate in "$root"/*/; do
-    [[ -f "${candidate}rebuild-manifest.json" ]] && dir="${candidate%/}"
-  done
-  [[ -n "$dir" ]] || { err "No Hermes backup found in ${root}"; return 1; }
-  if ! jq -e '.version == 1' "${dir}/rebuild-manifest.json" >/dev/null 2>&1; then
-    err "NemoHermes can restore the newest Hermes backup itself; run: nemohermes hermes rebuild --yes"
-    return 1
-  fi
-  if ! jq -e '.sandboxName == "hermes" and .dir == "/sandbox/.hermes" and
-      ((.failedBackupDirs // []) | length) == 0' "${dir}/rebuild-manifest.json" >/dev/null 2>&1; then
-    err "The newest Hermes backup is incomplete: ${dir}"
-    return 1
-  fi
-  if [[ -n "$container" ]]; then
-    workspace_hermes_running_container_name >/dev/null &&
-      { err "Hermes is running; back it up with: spark ws backup"; return 1; }
-    finished=$(docker inspect --format '{{.State.FinishedAt}}' "$container" 2>/dev/null) || return 1
-    age=$(jq -nr --arg finished "$finished" --arg backup "${dir##*/}" '
-      ($finished | sub("[.][0-9]+Z$"; "Z") | fromdateiso8601) -
-      ($backup | capture("^(?<d>[0-9-]{10})T(?<h>[0-9]{2})-(?<m>[0-9]{2})-(?<s>[0-9]{2})") |
-        "\(.d)T\(.h):\(.m):\(.s)Z" | fromdateiso8601)' 2>/dev/null) || return 1
-    if [[ ! "$age" =~ ^-?[0-9]+$ ]] || (( age > WORKSPACE_HERMES_RECREATE_MAX_GAP_SECONDS )); then
-      err "Hermes kept running after its newest backup, so that backup misses changes: ${dir}"
-      return 1
-    fi
-  fi
-  for db in runtime/state.db kanban.db runtime/cron-executions.db; do
-    [[ -f "${dir}/${db}" ]] || continue
-    python3 -I -c '
-import sqlite3, sys
-from urllib.parse import quote
-db = sqlite3.connect("file:" + quote(sys.argv[1]) + "?mode=ro&immutable=1", uri=True)
-sys.exit(db.execute("pragma integrity_check").fetchone()[0] != "ok")
-' "${dir}/${db}" 2>/dev/null || { err "Damaged database in the Hermes backup: ${dir}/${db}"; return 1; }
-  done
-  printf '%s\n' "$dir"
-}
-
-# Copy the user state of a version 1 backup into the new sandbox. The logs, the
-# old dashboard home and the plugins that NemoHermes and Spark install again
-# stay in the backup only.
-workspace_restore_hermes_state() {
-  local backup="$1" stage binary item rc=0
-  local paths=() remote="/sandbox/.spark-restore.tar"
-  for item in SOUL.md .hermes_history memories sessions skills cron plans workspace profiles cache \
-    pairing platforms weixin skins plugins kanban.db runtime/state.db runtime/cron-executions.db; do
-    [[ -e "${backup}/${item}" ]] && paths+=("$item")
-  done
-  [[ "${#paths[@]}" -gt 0 ]] || return 1
-  binary=$(workspace_hermes_python_binary) || return 1
-  stage=$(mktemp -d) || return 1
-  (umask 077; COPYFILE_DISABLE=1 tar -C "$backup" --exclude 'plugins/nemoclaw' --exclude 'plugins/web-spark-ddgs' \
-    --exclude '*.lock' -cf "${stage}/restore.tar" "${paths[@]}") &&
-    openshell sandbox upload hermes "${stage}/restore.tar" "$remote" --no-git-ignore >/dev/null 2>&1 || rc=1
-  rm -rf "$stage"
-  [[ "$rc" -eq 0 ]] || return 1
-  nemohermes hermes exec --no-tty --timeout 300 -- "$binary" -c "$(workspace_hermes_restore_program)" \
-    "$remote" /sandbox/.hermes >/dev/null
-}
-
-# Runs inside the sandbox. Hermes and its gateway use different users that share
-# a group, so keep the modes of existing paths and give new ones group access.
-workspace_hermes_restore_program() {
-  cat <<'PY'
-import os, shutil, sqlite3, sys, tarfile, tempfile
-from pathlib import Path
-
-archive, home = Path(sys.argv[1]), Path(sys.argv[2])
-DATABASES = ("kanban.db", "runtime/state.db", "runtime/cron-executions.db")
-
-
-def rows(db):
-    names = [r[0] for r in db.execute(
-        "select name from sqlite_master where type = 'table' and name not like '%fts%'")]
-    return {n: db.execute('select count(*) from "%s"' % n).fetchone()[0] for n in names}
-
-
-def restore_database(source, target):
-    created = not target.exists()
-    old, new = sqlite3.connect(source), sqlite3.connect(target, timeout=60)
-    old.backup(new)
-    if rows(old) != rows(new):
-        sys.exit("incomplete database: %s" % target)
-    old.close()
-    new.close()
-    if created:
-        target.chmod(0o660)
-
-
-def restore_tree(source, target):
-    if not target.is_dir():
-        target.mkdir()
-        target.chmod(0o2770)
-    for entry in sorted(source.iterdir()):
-        destination = target / entry.name
-        if entry.is_symlink():
-            if destination.is_symlink() or destination.is_file():
-                destination.unlink()
-            destination.symlink_to(os.readlink(entry))
-        elif entry.is_dir():
-            restore_tree(entry, destination)
-        else:
-            created = not destination.exists()
-            shutil.copyfile(entry, destination)
-            if created:
-                destination.chmod(0o660 | (entry.stat().st_mode & 0o110))
-
-
-stage = Path(tempfile.mkdtemp(prefix=".spark-restore-", dir=str(archive.parent)))
-try:
-    with tarfile.open(archive) as tar:
-        tar.extractall(stage, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
-    for name in DATABASES:
-        if (stage / name).is_file():
-            (home / name).parent.mkdir(exist_ok=True)
-            restore_database(stage / name, home / name)
-            (stage / name).unlink()
-    # Hermes updates a bundled skill only while it matches its manifest, so do
-    # not mix the files of two releases. It adds the missing skills at startup.
-    if (stage / "skills").is_dir() and (home / "skills").is_dir():
-        for entry in (home / "skills").iterdir():
-            if entry.is_dir() and not entry.is_symlink():
-                shutil.rmtree(entry)
-            else:
-                entry.unlink()
-    restore_tree(stage, home)
-finally:
-    shutil.rmtree(stage, ignore_errors=True)
-    if archive.exists():
-        archive.unlink()
-PY
-}
-
-# NemoHermes refuses to remove a container without the OpenShell workspace label,
-# which older releases did not set. OpenShell owns that container, so let it
-# delete the sandbox, but only when both agree on the sandbox ID.
-workspace_delete_unlabeled_hermes_sandbox() {
-  local container="$1" workspace id attempt
-  workspace=$(docker inspect --format '{{index .Config.Labels "openshell.ai/sandbox-workspace"}}' "$container") || return 1
-  [[ -z "$workspace" ]] || return 0
-  id=$(docker inspect --format '{{index .Config.Labels "openshell.ai/sandbox-id"}}' "$container") || return 1
-  [[ -n "$id" ]] && openshell sandbox list -g nemoclaw -o json | jq -e --arg id "$id" \
-    'map(select(.name == "hermes") | .id) == [$id]' >/dev/null || return 1
-  openshell sandbox delete hermes -g nemoclaw || return 1
-  for ((attempt = 1; attempt <= 30; attempt++)); do
-    docker inspect "$container" >/dev/null 2>&1 || return 0
-    sleep 1
-  done
-  return 1
-}
-
-# Remove the old sandbox and the OpenShell database, whose provider records have
-# no workspace either. The database stays in the backup directory.
-workspace_remove_old_hermes() {
-  local container="$1" dir="$2" log="$3" db
-  db="${XDG_STATE_HOME:-${HOME}/.local/state}/nemoclaw/openshell-docker-gateway/openshell.db"
-  if [[ -n "$container" ]] || jq -e '.sandboxes.hermes' "${HOME}/.nemoclaw/sandboxes.json" >/dev/null 2>&1; then
-    workspace_refresh_openshell_client_cert ||
-      { err "Could not renew the OpenShell client certificate"; return 1; }
-    { [[ -z "$container" ]] || workspace_delete_unlabeled_hermes_sandbox "$container"; } >>"$log" 2>&1 &&
-      nemohermes hermes destroy --yes --cleanup-gateway >>"$log" 2>&1 ||
-      { err "Could not remove the old Hermes sandbox (log: ${log})"; return 1; }
-  fi
-  [[ -f "$db" && ! -e "${dir}/openshell.db" ]] || return 0
-  if systemctl --user is-active --quiet nemoclaw-openshell-gateway.service 2>/dev/null; then
-    systemctl --user stop nemoclaw-openshell-gateway.service >>"$log" 2>&1 || return 1
-  fi
-  mv "$db"* "$dir/"
-}
-
-workspace_hermes_old_dashboard_has_chats() {
-  [[ -f "${1}/dashboard-home/state.db" ]] && python3 -I -c '
-import sqlite3, sys
-from urllib.parse import quote
-db = sqlite3.connect("file:" + quote(sys.argv[1]) + "?mode=ro&immutable=1", uri=True)
-sys.exit(db.execute("select count(*) from sessions").fetchone()[0] == 0)
-' "${1}/dashboard-home/state.db" 2>/dev/null
-}
-
-# OpenShell cannot start or update a sandbox that an older release without
-# workspaces created. Create Hermes again and restore its last backup. The
-# pending file lets the same command continue after a failure.
-workspace_recreate_hermes() {
-  local container backup="" dir="" stamp log pending="${WORKSPACE_CONFIG_DIR}/hermes-restore-pending"
-  if [[ -s "$pending" ]]; then
-    { IFS= read -r backup && IFS= read -r dir; } < "$pending" || return 1
-    [[ -d "$backup" && -d "$dir" ]] || { err "The pending Hermes backup is missing: ${backup}"; return 1; }
-  fi
-  if jq -e '(.sandboxes // {} | keys) - ["hermes"] | length > 0' "${HOME}/.nemoclaw/sandboxes.json" >/dev/null 2>&1; then
-    err "Other NemoClaw sandboxes use the same OpenShell gateway; remove or move them first"
-    return 1
-  fi
-  log="${WORKSPACE_CONFIG_DIR}/hermes-recreate.log"
-  (umask 077; : >> "$log") && chmod 600 "$log" || return 1
-
-  if [[ -z "$backup" ]] || ! workspace_hermes_running_container_name >/dev/null ||
-    ! workspace_hermes_sandbox_current; then
-    container=$(workspace_hermes_container_name 2>/dev/null || true)
-    if [[ -z "$backup" ]]; then
-      backup=$(workspace_hermes_recreate_backup "$container") || return 1
-      info "Hermes backup: ${backup}"
-      stamp=$(date +%Y%m%d-%H%M%S)
-      dir="${WORKSPACE_DATA_DIR}/backups/hermes-recreate-${stamp}"
-      (umask 077; mkdir -p "$dir") || return 1
-      cp -p "${HOME}/.nemoclaw/sandboxes.json" "$dir/" 2>/dev/null || true
-      if [[ -n "$container" ]]; then
-        docker commit "$container" "spark-hermes-backup:${stamp}" >>"$log" 2>&1 ||
-          { err "Could not save the old Hermes container (log: ${log})"; return 1; }
-        info "Old Hermes container saved as image spark-hermes-backup:${stamp}"
-      fi
-      (umask 077; printf '%s\n%s\n' "$backup" "$dir" > "$pending") || return 1
-    fi
-    workspace_remove_old_hermes "$container" "$dir" "$log" || return 1
-    info "Old Hermes sandbox removed; its registration is in ${dir}"
-    warn "Creating Hermes again; this can take several minutes (log: ${log})"
-    (
-      nemohermes_export_workspace_env || exit 1
-      workspace_secure_nemoclaw_dirs || exit 1
-      export TMPDIR=/tmp NEMOCLAW_HERMES_DASHBOARD_HOST=127.0.0.1
-      nemohermes onboard --non-interactive --yes-i-accept-third-party-software --yes --no-gpu \
-        --control-ui-port "$NEMOCLAW_DASHBOARD_PORT"
-    ) >>"$log" 2>&1 || { err "Could not create Hermes; run the same command again (log: ${log})"; return 1; }
-  fi
-
-  # Hermes 0.21 deletes the chats that are idle for 90 days when it starts. Older
-  # releases kept them, so turn that off before old chats arrive.
-  nemohermes hermes config set --config-accept-new-path --key sessions.auto_prune --value false >>"$log" 2>&1 ||
-    { err "Could not turn off the Hermes chat clean-up; run the same command again (log: ${log})"; return 1; }
-  workspace_restore_hermes_state "$backup" 2>>"$log" ||
-    { err "Could not restore ${backup}; run the same command again (log: ${log})"; return 1; }
-  rm -f "$pending"
-  info "Hermes state restored"
-  ! workspace_hermes_old_dashboard_has_chats "$backup" ||
-    warn "Chats of the old dashboard are not imported; they stay in ${backup}/dashboard-home"
-  workspace_set_env_key HERMES_ONBOARD_STATUS configured
-  nemohermes hermes gateway restart --quiet >>"$log" 2>&1 || return 1
-  # The check needs a real answer from DuckDuckGo, which can block the machine
-  # for a time. That must not stop the rest of the repair.
-  workspace_configure_hermes_web || warn "Hermes web search does not work now; check it later with: spark ws doctor"
-}
-
-workspace_nemohermes_maintained_release() {
-  local check_rc
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  if workspace_nemohermes_update_available; then
-    return 1
-  else
-    check_rc=$?
-    [[ "$check_rc" -eq 1 ]]
   fi
 }
 
@@ -4417,7 +3619,7 @@ workspace_hermes_vikunja_provider_exists() {
 }
 
 workspace_hermes_vikunja_provider_attached() {
-  openshell sandbox provider list hermes 2>/dev/null \
+  openshell sandbox provider list "$WORKSPACE_HERMES_SANDBOX" 2>/dev/null \
     | grep -Eq "^${WORKSPACE_HERMES_VIKUNJA_PROVIDER}[[:space:]]"
 }
 
@@ -4484,18 +3686,9 @@ EOF
   workspace_install_hermes_skill "$skill_dir"
 }
 
-# NemoHermes does not replace an installed skill, so remove an old one first.
-workspace_install_hermes_skill() {
-  local dir="$1" name="${1##*/}"
-  nemohermes hermes exec --no-tty --timeout 20 -- cat "/sandbox/.hermes/skills/${name}/SKILL.md" 2>/dev/null |
-    cmp -s - "${dir}/SKILL.md" && return 0
-  nemohermes hermes skill remove "$name" >/dev/null 2>&1 || true
-  nemohermes hermes skill install "$dir" >/dev/null 2>&1
-}
-
 workspace_hermes_vikunja_api_ready() {
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  nemohermes hermes exec --no-tty --timeout 20 -- sh -lc '
+  command -v openshell >/dev/null 2>&1 || return 1
+  workspace_hermes_exec --timeout 20 -- sh -lc '
     url="$1" expected="$2"
     test -n "${VIKUNJA_API_TOKEN:-}" || exit 1
     curl -fsS --max-time 10 "$url/user" \
@@ -4547,11 +3740,11 @@ workspace_connect_hermes_api() {
   type=$(workspace_hermes_provider_type "$provider" "$key" "$host" "$port") || return 1
   current=$(openshell provider list -o json 2>/dev/null |
     jq -r --arg name "$provider" '[.[]? | select(.name == $name) | .type][0] // empty') || return 1
-  ! openshell sandbox provider list hermes 2>/dev/null | grep -Eq "^${provider}[[:space:]]" || attached=1
+  ! openshell sandbox provider list "$WORKSPACE_HERMES_SANDBOX" 2>/dev/null | grep -Eq "^${provider}[[:space:]]" || attached=1
   if [[ -n "$current" && "$current" != "$type" ]]; then
     # The type of a provider cannot change.
     [[ "$attached" == "0" ]] ||
-      openshell sandbox provider detach hermes "$provider" >/dev/null 2>&1 || return 1
+      openshell sandbox provider detach "$WORKSPACE_HERMES_SANDBOX" "$provider" >/dev/null 2>&1 || return 1
     openshell provider delete "$provider" >/dev/null 2>&1 || return 1
     current="" attached=0
   fi
@@ -4564,8 +3757,8 @@ workspace_connect_hermes_api() {
     fi
   ) >/dev/null 2>&1 || return 1
   [[ "$attached" == "1" ]] ||
-    openshell sandbox provider attach hermes "$provider" >/dev/null 2>&1 || return 1
-  openshell policy update hermes \
+    openshell sandbox provider attach "$WORKSPACE_HERMES_SANDBOX" "$provider" >/dev/null 2>&1 || return 1
+  openshell policy update "$WORKSPACE_HERMES_SANDBOX" \
     --add-endpoint "${host}:${port}:read-write:rest:enforce" \
     --binary /usr/bin/curl --rule-name "$rule" --wait >/dev/null 2>&1 \
     || return 1
@@ -4579,29 +3772,12 @@ workspace_connect_hermes_api() {
   fi
 }
 
-workspace_restart_hermes_sandbox() {
-  workspace_pause_hermes_private_proxy && workspace_start_hermes_private_proxy
-}
-
-# "nemohermes exec" cannot read the environment of other processes.
-workspace_hermes_gateway_has_env() {
-  local container
-  container=$(workspace_hermes_running_container_name) || return 1
-  docker exec "$container" sh -c '
-    for dir in /proc/[0-9]*; do
-      tr "\0" " " < "$dir/cmdline" | grep -q "hermes.* [g]ateway run" || continue
-      tr "\0" "\n" < "$dir/environ" | grep -q "^$1=" && exit 0
-    done
-    exit 1
-  ' spark-env "$1" >/dev/null 2>&1
-}
-
 workspace_setup_hermes_vikunja_access() {
   local token attempt attempts="${SPARK_WORKSPACE_HERMES_API_ATTEMPTS:-10}"
   [[ "$attempts" =~ ^[1-9][0-9]*$ ]] || attempts=10
   command -v jq >/dev/null 2>&1 || return 1
   command -v openshell >/dev/null 2>&1 || return 1
-  command -v nemohermes >/dev/null 2>&1 || return 1
+  ! workspace_hermes_legacy || return 1
   token=$(workspace_read_env VIKUNJA_HERMES_API_TOKEN 2>/dev/null || true)
   [[ -n "$token" ]] || return 1
   [[ "$(workspace_read_env VIKUNJA_HERMES_API_STATUS 2>/dev/null || true)" == "verified" ]] || return 1
@@ -4692,8 +3868,8 @@ EOF
 }
 
 workspace_hermes_super_productivity_api_ready() {
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  nemohermes hermes exec --no-tty --timeout 20 -- sh -lc '
+  command -v openshell >/dev/null 2>&1 || return 1
+  workspace_hermes_exec --timeout 20 -- sh -lc '
     curl -fsS --max-time 10 -H "Host: 127.0.0.1:3876" "$1/health" | jq -e ".ok == true and .data.rendererReady == true" >/dev/null
   ' spark-super-productivity "$WORKSPACE_HERMES_SUPER_PRODUCTIVITY_API_URL" >/dev/null 2>&1
 }
@@ -4702,9 +3878,9 @@ workspace_setup_hermes_super_productivity_access() {
   local attempt attempts="${SPARK_WORKSPACE_HERMES_API_ATTEMPTS:-60}"
   [[ "$attempts" =~ ^[1-9][0-9]*$ ]] || attempts=60
   command -v openshell >/dev/null 2>&1 || return 1
-  command -v nemohermes >/dev/null 2>&1 || return 1
+  ! workspace_hermes_legacy || return 1
   workspace_start_hermes_super_productivity_proxy || return 1
-  openshell policy update hermes \
+  openshell policy update "$WORKSPACE_HERMES_SANDBOX" \
     --add-endpoint host.openshell.internal:3877:read-write:rest:enforce \
     --binary /usr/bin/curl --rule-name spark-super-productivity-api --wait >/dev/null 2>&1 \
     || return 1
@@ -4726,7 +3902,7 @@ workspace_hermes_todoist_provider_exists() {
 }
 
 workspace_hermes_todoist_provider_attached() {
-  openshell sandbox provider list hermes 2>/dev/null \
+  openshell sandbox provider list "$WORKSPACE_HERMES_SANDBOX" 2>/dev/null \
     | grep -Eq "^${WORKSPACE_HERMES_TODOIST_PROVIDER}[[:space:]]"
 }
 
@@ -4797,8 +3973,8 @@ EOF
 }
 
 workspace_hermes_todoist_access_ready() {
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  nemohermes hermes exec --no-tty --timeout 25 -- sh -lc '
+  command -v openshell >/dev/null 2>&1 || return 1
+  workspace_hermes_exec --timeout 25 -- sh -lc '
     test -n "${TODOIST_API_TOKEN:-}" || exit 1
     curl -fsS --max-time 15 "$1/projects?limit=1" \
       -H "Authorization: Bearer ${TODOIST_API_TOKEN}" \
@@ -4807,8 +3983,8 @@ workspace_hermes_todoist_access_ready() {
 }
 
 workspace_hermes_todoist_label_ready() {
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  nemohermes hermes exec --no-tty --timeout 25 -- sh -lc '
+  command -v openshell >/dev/null 2>&1 || return 1
+  workspace_hermes_exec --timeout 25 -- sh -lc '
     set -eu
     test -n "${TODOIST_API_TOKEN:-}" || exit 1
     cursor=""
@@ -4830,7 +4006,7 @@ workspace_hermes_todoist_label_ready() {
 
 workspace_ensure_hermes_todoist_label() {
   workspace_hermes_todoist_label_ready && return 0
-  nemohermes hermes exec --no-tty --timeout 25 -- sh -lc '
+  workspace_hermes_exec --timeout 25 -- sh -lc '
     set -eu
     test -n "${TODOIST_API_TOKEN:-}" || exit 1
     cursor=""
@@ -4875,7 +4051,7 @@ workspace_setup_hermes_todoist_access() {
   [[ "$attempts" =~ ^[1-9][0-9]*$ ]] || attempts=10
   command -v jq >/dev/null 2>&1 || return 1
   command -v openshell >/dev/null 2>&1 || return 1
-  command -v nemohermes >/dev/null 2>&1 || return 1
+  ! workspace_hermes_legacy || return 1
   token=$(workspace_read_env TODOIST_API_TOKEN 2>/dev/null || true)
   [[ -n "$token" ]] || return 1
   workspace_set_env_key TODOIST_API_STATUS pending
@@ -5030,9 +4206,11 @@ SQL
 }
 
 workspace_cleanup_abandoned_hermes_access() {
-  local manager="$1" rule skill skill_dir skill_out="" failed=0 provider=""
+  local manager="$1" rule skill skill_dir failed=0 provider=""
   command -v openshell >/dev/null 2>&1 || return 1
-  command -v nemohermes >/dev/null 2>&1 || return 1
+  # Also for a NemoHermes install that is not migrated yet.
+  local WORKSPACE_HERMES_SANDBOX
+  WORKSPACE_HERMES_SANDBOX=$(workspace_hermes_active_sandbox)
   case "$manager" in
     vikunja)
       rule=spark-vikunja-api
@@ -5055,12 +4233,12 @@ workspace_cleanup_abandoned_hermes_access() {
       ;;
     *) return 1 ;;
   esac
-  openshell policy update hermes --remove-rule "$rule" --wait >/dev/null 2>&1 || failed=1
+  openshell policy update "$WORKSPACE_HERMES_SANDBOX" --remove-rule "$rule" --wait >/dev/null 2>&1 || failed=1
   if [[ -n "$provider" ]]; then
     case "$manager" in
       vikunja)
         if workspace_hermes_vikunja_provider_attached; then
-          openshell sandbox provider detach hermes "$provider" >/dev/null 2>&1 || failed=1
+          openshell sandbox provider detach "$WORKSPACE_HERMES_SANDBOX" "$provider" >/dev/null 2>&1 || failed=1
         fi
         if workspace_hermes_vikunja_provider_exists; then
           openshell provider delete "$provider" >/dev/null 2>&1 || failed=1
@@ -5068,7 +4246,7 @@ workspace_cleanup_abandoned_hermes_access() {
         ;;
       todoist)
         if workspace_hermes_todoist_provider_attached; then
-          openshell sandbox provider detach hermes "$provider" >/dev/null 2>&1 || failed=1
+          openshell sandbox provider detach "$WORKSPACE_HERMES_SANDBOX" "$provider" >/dev/null 2>&1 || failed=1
         fi
         if workspace_hermes_todoist_provider_exists; then
           openshell provider delete "$provider" >/dev/null 2>&1 || failed=1
@@ -5076,9 +4254,7 @@ workspace_cleanup_abandoned_hermes_access() {
         ;;
     esac
   fi
-  if ! skill_out=$(nemohermes hermes skill remove "$skill" 2>&1); then
-    [[ "$skill_out" == *"is not installed"* ]] || failed=1
-  fi
+  workspace_remove_hermes_skill "$skill" || failed=1
   if [[ "$failed" == "0" ]]; then
     workspace_remove_managed_path "$skill_dir" || return 1
   fi
@@ -5149,116 +4325,6 @@ workspace_finalize_task_manager_teardown() {
   workspace_remove_env_file_key "$WORKSPACE_ENV_FILE" WORKSPACE_TASK_MANAGER_TEARDOWN_PENDING
   workspace_remove_env_file_key "$WORKSPACE_ENV_FILE" WORKSPACE_TASK_MANAGER_TEARDOWN_IMAGES
   info "Removed abandoned $(workspace_task_manager_label "$abandoned") services, images and data"
-}
-
-workspace_setup_hermes() {
-  local model="$1" tailnet="$2" check_only="$3" hermes_url litellm_model
-  hermes_url=$(workspace_read_env HERMES_URL 2>/dev/null || true)
-  [[ -n "$hermes_url" ]] || hermes_url=$(workspace_url_for hermes "$tailnet" "$WORKSPACE_HERMES_PORT")
-  if [[ -z "$hermes_url" && "$check_only" != "1" ]]; then
-    setup_fail "Hermes URL is not configured; fix Tailscale workspace access first"
-    return 0
-  fi
-  litellm_model=$(workspace_litellm_model_name "$model")
-  if command -v nemohermes >/dev/null 2>&1; then
-    info "NemoHermes: installed"
-    [[ "$check_only" == "1" ]] && return 0
-    if workspace_update_nemohermes_if_needed; then
-      :
-    else
-      setup_fail "NemoHermes update failed; run spark update --nemohermes"
-      return 0
-    fi
-    if workspace_hermes_running; then
-      if ! workspace_hermes_inference_route_ready || ! workspace_hermes_config_model_ready "$litellm_model"; then
-        if ! NEMOCLAW_SANDBOX_NAME=hermes nemohermes inference set \
-          --provider compatible-endpoint --model "$litellm_model" \
-          --sandbox hermes --no-verify >/dev/null 2>&1; then
-          setup_fail "Could not synchronize Hermes inference configuration"
-          return 0
-        fi
-      fi
-      if ! workspace_configure_hermes_runtime "$model"; then
-        setup_fail "Could not synchronize Hermes runtime configuration"
-        return 0
-      fi
-      if ! workspace_configure_hermes_web; then
-        setup_fail "Could not configure Hermes web search"
-        return 0
-      fi
-      if ! workspace_hermes_session_delete_ready; then
-        setup_fail "Hermes session store does not support deletion"
-        return 0
-      fi
-    fi
-    if workspace_hermes_config_ready "$litellm_model"; then
-      workspace_set_env_key HERMES_ONBOARD_STATUS configured
-      info "Hermes already configured with ${litellm_model}"
-      return 0
-    fi
-    TMPDIR=/tmp \
-      NEMOCLAW_AGENT=hermes \
-      NEMOCLAW_ACCEPT_THIRD_PARTY_SOFTWARE=1 \
-      NEMOCLAW_NON_INTERACTIVE=1 \
-      NEMOCLAW_YES=1 \
-      NEMOCLAW_SANDBOX_NAME=hermes \
-      NEMOCLAW_LOCAL_INFERENCE_TIMEOUT=300 \
-      NEMOCLAW_SANDBOX_READY_TIMEOUT=600 \
-      NEMOCLAW_NO_GPU=1 \
-      NEMOCLAW_SANDBOX_GPU=0 \
-      NEMOCLAW_PROVIDER=custom \
-      NEMOCLAW_ENDPOINT_URL="http://host.openshell.internal:${GATEWAY_PORT}/v1" \
-      NEMOCLAW_MODEL="$litellm_model" \
-      NEMOCLAW_PREFERRED_API=openai-completions \
-      NEMOCLAW_DASHBOARD_PORT="$WORKSPACE_HERMES_PORT" \
-      NEMOCLAW_HERMES_DASHBOARD_HOST=127.0.0.1 \
-      NEMOCLAW_POLICY_TIER=restricted \
-      NEMOCLAW_POLICY_MODE=suggested \
-      COMPATIBLE_API_KEY="$(gateway_managed_client_key)" \
-      CHAT_UI_URL="$hermes_url" \
-      nemohermes onboard --non-interactive --yes-i-accept-third-party-software \
-        --yes \
-        --no-gpu \
-        --control-ui-port "$WORKSPACE_HERMES_PORT" >/dev/null 2>&1 \
-      && workspace_start_hermes_private_proxy \
-      && workspace_configure_hermes_runtime "$model" \
-      && workspace_configure_hermes_web \
-      && workspace_hermes_session_delete_ready \
-      && { workspace_set_env_key HERMES_ONBOARD_STATUS configured; info "Hermes onboarded with ${litellm_model}"; } \
-      || { workspace_set_env_key HERMES_ONBOARD_STATUS manual; setup_fail "Hermes onboarding failed; run nemohermes onboard manually"; }
-  elif [[ "$check_only" == "1" ]]; then
-    setup_fail "NemoHermes not installed"
-  else
-    warn "Installing NemoClaw/Hermes"
-    workspace_secure_nemoclaw_dirs || warn "Could not restrict the NemoClaw executable directories"
-    TMPDIR=/tmp \
-      NEMOCLAW_AGENT=hermes \
-      NEMOCLAW_NON_INTERACTIVE=1 \
-      NEMOCLAW_ACCEPT_THIRD_PARTY_SOFTWARE=1 \
-      NEMOCLAW_YES=1 \
-      NEMOCLAW_SANDBOX_NAME=hermes \
-      NEMOCLAW_LOCAL_INFERENCE_TIMEOUT=300 \
-      NEMOCLAW_SANDBOX_READY_TIMEOUT=600 \
-      NEMOCLAW_NO_GPU=1 \
-      NEMOCLAW_SANDBOX_GPU=0 \
-      NEMOCLAW_PROVIDER=custom \
-      NEMOCLAW_ENDPOINT_URL="http://host.openshell.internal:${GATEWAY_PORT}/v1" \
-      NEMOCLAW_MODEL="$litellm_model" \
-      NEMOCLAW_PREFERRED_API=openai-completions \
-      NEMOCLAW_DASHBOARD_PORT="$WORKSPACE_HERMES_PORT" \
-      NEMOCLAW_HERMES_DASHBOARD_HOST=127.0.0.1 \
-      NEMOCLAW_POLICY_TIER=restricted \
-      NEMOCLAW_POLICY_MODE=suggested \
-      COMPATIBLE_API_KEY="$(gateway_managed_client_key)" \
-      CHAT_UI_URL="$hermes_url" \
-      bash -c 'umask 022; curl -fsSL https://www.nvidia.com/nemoclaw.sh | bash' || true
-    if command -v nemohermes >/dev/null 2>&1 && workspace_start_hermes_gateway_proxy; then
-      workspace_setup_hermes "$model" "$tailnet" "$check_only"
-    else
-      workspace_set_env_key HERMES_ONBOARD_STATUS manual
-      setup_fail "Hermes/NemoClaw install failed"
-    fi
-  fi
 }
 
 workspace_prompt() {
@@ -5529,6 +4595,15 @@ workspace_setup() {
       --yes|-y) auto_yes=1; shift ;;
       --check) check_only=1; shift ;;
       --model) requested_model="${2:-}"; [[ -n "$requested_model" ]] || die "--model requires a value"; shift 2 ;;
+      --hermes-user)
+        SPARK_WORKSPACE_HERMES_USER="${2:-}"
+        [[ -n "$SPARK_WORKSPACE_HERMES_USER" ]] || die "--hermes-user requires a value"
+        shift 2 ;;
+      --hermes-password-file)
+        SPARK_WORKSPACE_HERMES_PASSWORD_FILE="${2:-}"
+        [[ -f "$SPARK_WORKSPACE_HERMES_PASSWORD_FILE" ]] || die "--hermes-password-file requires a file"
+        shift 2 ;;
+      --migrate-hermes) SPARK_WORKSPACE_HERMES_MIGRATE=1; shift ;;
       --remote) remote_spec="${2:-}"; [[ -n "$remote_spec" ]] || die "--remote requires user@host"; shift 2 ;;
       --task-manager)
         requested_task_manager="${2:-}"
@@ -5784,33 +4859,27 @@ workspace_setup() {
   workspace_compose up -d --remove-orphans && info "Compose project ${WORKSPACE_PROJECT} started" || setup_fail "Could not start workspace compose"
   workspace_ensure_postgres_databases
   if [[ "$check_only" != "1" ]]; then
-    workspace_start_hermes_dashboard_proxy || setup_fail "Could not start Hermes Tailscale dashboard proxy"
+    workspace_hermes_prepare_publishing "$auto_yes" || setup_fail "Could not prepare the Hermes sign-in"
   fi
   workspace_configure_tailscale "$tailnet" "$check_only" "$funnel_action" "$auto_yes"
   if workspace_tailscale_services_mode && workspace_tailscale_service_host_advertised; then
-    if command -v nemohermes >/dev/null 2>&1; then
-      workspace_start_hermes_gateway_proxy \
-        && workspace_setup_hermes "$model" "$tailnet" "$check_only" \
-        || setup_fail "Could not expose LiteLLM on the private OpenShell bridge"
-    else
-      workspace_setup_hermes "$model" "$tailnet" "$check_only"
-    fi
+    workspace_setup_hermes "$model" "$tailnet" "$check_only"
   else
     workspace_set_env_key HERMES_ONBOARD_STATUS manual
     setup_fail "Hermes onboarding skipped until Tailscale private access is configured"
   fi
   case "$task_manager" in
     super-productivity)
-      workspace_setup_hermes_super_productivity_access \
+      workspace_hermes_keeps_legacy || workspace_setup_hermes_super_productivity_access \
         || setup_fail "Could not give Hermes private Super Productivity API access"
       ;;
     todoist)
-      workspace_setup_hermes_todoist_access \
+      workspace_hermes_keeps_legacy || workspace_setup_hermes_todoist_access \
         || setup_fail "Could not give Hermes verified Todoist API access"
       ;;
     *)
       workspace_create_vikunja_users "$human_pass" || die "Could not configure Vikunja bot-hermes automatically" "Fix Vikunja and rerun spark ws setup"
-      workspace_setup_hermes_vikunja_access \
+      workspace_hermes_keeps_legacy || workspace_setup_hermes_vikunja_access \
         || setup_fail "Could not give Hermes verified Vikunja API access"
       [[ ! "$vikunja_previous_status" =~ ^(created|exists)$ && "$(workspace_read_env VIKUNJA_HUMAN_USER_STATUS 2>/dev/null || true)" == "created" ]] \
         && WORKSPACE_SHOW_VIKUNJA_PASSWORD=1
@@ -5849,38 +4918,6 @@ workspace_setup() {
   workspace_print_initial_credentials "$human_user" "$human_email" "$human_pass" "$n8n_email" "$n8n_pass"
   unset SPARK_WORKSPACE_VIKUNJA_PASSWORD SPARK_WORKSPACE_TODOIST_TOKEN SPARK_WORKSPACE_N8N_PASSWORD human_pass n8n_pass
   return "$setup_rc"
-}
-
-workspace_print_verbose_hermes_status() {
-  local out json
-  json=$(nemohermes hermes status --json 2>/dev/null || true)
-  if command -v jq >/dev/null 2>&1 && printf '%s\n' "$json" | jq -e . >/dev/null 2>&1; then
-    printf "  ${BOLD}NemoHermes details${NC}\n"
-    printf '%s\n' "$json" | jq .
-    return 0
-  fi
-  out=$(nemohermes hermes status 2>/dev/null || nemohermes status 2>/dev/null || true)
-  printf '%s\n' "$out" | awk '
-    /Sandbox-scoped status for/ { capture=1 }
-    capture {
-      scoped = scoped $0 ORS
-      if ($0 ~ /^[[:space:]]*Agent:[[:space:]]/) {
-        capture=0
-        captured=1
-      }
-      next
-    }
-    {
-      print
-      if (captured && ! inserted && $0 ~ /Revision:/) {
-        printf "\n%s", scoped
-        inserted=1
-      }
-    }
-    END {
-      if (captured && ! inserted) printf "\n%s", scoped
-    }
-  '
 }
 
 workspace_service_runtime_state() {
@@ -6062,7 +5099,7 @@ cmd_workspace_status() {
       --quiet) quiet=1 ;;
       --help|-h)
         printf "Usage: spark ws status [--verbose] [--json|--quiet]\n"
-        printf "  --verbose  Include full NemoHermes sandbox and policy details.\n"
+        printf "  --verbose  Include Hermes sandbox details.\n"
         return 0
         ;;
       *) die "Unknown ws status option: $1" "Usage: spark ws status [--verbose] [--json|--quiet]" ;;
@@ -6079,11 +5116,15 @@ cmd_workspace_status() {
     return 1
   fi
   workspace_print_status_summary
-  if [[ "$verbose" == "1" ]] && command -v nemohermes >/dev/null 2>&1; then
+  if ! command -v openshell >/dev/null 2>&1; then
+    warn "OpenShell not installed"
+  elif [[ "$verbose" == "1" ]]; then
     printf "\n"
     workspace_print_verbose_hermes_status
-  elif ! command -v nemohermes >/dev/null 2>&1; then
-    warn "NemoHermes not installed"
+  elif workspace_hermes_legacy; then
+    warn "Hermes still runs on NemoHermes; to replace it: $(workspace_hermes_legacy_hint)"
+  elif ! workspace_hermes_login_ready; then
+    warn "Hermes has no password, so it is not published; set it with: spark ws setup --hermes-password-file FILE"
   fi
   printf "\n"
   workspace_status_operational
@@ -6168,10 +5209,6 @@ workspace_start() {
       ;;
   esac
 
-  workspace_start_hermes_dashboard_proxy \
-    && info "Hermes dashboard proxy started" \
-    || { err "Could not start Hermes dashboard proxy"; rc=1; }
-
   tailnet=$(workspace_tailnet_suffix 2>/dev/null || true)
   if workspace_tailscale_services_configured; then
     info "Tailscale workspace access configured"
@@ -6184,9 +5221,9 @@ workspace_start() {
   fi
 
   if workspace_start_hermes_private_proxy; then
-    info "Hermes/NemoClaw started"
+    info "Hermes started"
   else
-    err "Could not start Hermes/NemoClaw"
+    err "Could not start Hermes"
     rc=1
   fi
 
@@ -6197,19 +5234,19 @@ workspace_start() {
 
 workspace_stop() {
   [[ $# -eq 0 ]] || die "Usage: spark ws stop"
-  local hermes_container="" model="" rc=0
+  local model="" rc=0
 
   printf "\n  ${BOLD}spark ws stop${NC}\n\n"
   workspace_configured || die "Workspace not configured" "Run: spark ws setup"
   model=$(workspace_main_model 2>/dev/null || true)
 
-  hermes_container=$(workspace_hermes_running_container_name 2>/dev/null || true)
-  if [[ -n "$hermes_container" ]]; then
+  if workspace_hermes_running; then
     workspace_pause_hermes_private_proxy &&
-      info "Paused Hermes/NemoClaw (${hermes_container}); sandbox state preserved" ||
-      { err "Could not pause Hermes/NemoClaw (${hermes_container})"; rc=1; }
+      info "Stopped Hermes; sandbox state preserved" ||
+      { err "Could not stop Hermes"; rc=1; }
   else
-    info "Hermes/NemoClaw already stopped"
+    workspace_hermes_legacy || workspace_hermes_stop_forwards
+    info "Hermes already stopped"
   fi
 
   workspace_stop_hermes_gateway_proxy
@@ -6217,8 +5254,6 @@ workspace_stop() {
   workspace_stop_hermes_vikunja_proxy
   workspace_stop_hermes_super_productivity_proxy
   info "Stopped Hermes task manager API bridge"
-  workspace_stop_hermes_dashboard_proxy
-  info "Stopped Hermes dashboard proxy"
 
   gateway_stop || rc=1
 
@@ -6249,43 +5284,34 @@ workspace_restart() {
 cmd_workspace_repair_help() {
   cat <<EOF
 
-  ${BOLD}Usage:${NC} spark ws repair [--yes] [--recreate-hermes | --force-hermes-rebuild]
-                         [--remote user@host]
+  ${BOLD}Usage:${NC} spark ws repair [--yes] [--recreate-hermes] [--remote user@host]
 
   Repairs runtime drift without deleting workspace data. Delegates model and
-  LiteLLM recovery to spark repair, restores private proxies, rebuilds Hermes
-  transactionally on MCP drift, and reapplies task-manager access.
+  LiteLLM recovery to spark repair, restores private proxies, creates Hermes
+  again when its sandbox cannot start, and reapplies task-manager access.
 
   ${BOLD}Flags:${NC}
-    --yes               Accept transactional Hermes rebuild when required.
-    --recreate-hermes   Create Hermes again from its last backup when an OpenShell
-                        upgrade left a sandbox that cannot start. Saves the old
-                        container as a Docker image first.
-    --force-hermes-rebuild
-                        Recreate an unrecoverable Hermes sandbox even if its
-                        backup is incomplete. May lose Hermes state; never n8n.
+    --yes               Do not ask before creating Hermes again.
+    --recreate-hermes   Create the Hermes sandbox again and keep its data.
     --remote user@host  Repair a configured remote workspace.
 
 EOF
 }
 
 workspace_repair() {
-  local auto_yes=0 force_rebuild=0 recreate=0 remote_spec="" model task_manager
+  local auto_yes=0 recreate=0 remote_spec="" model task_manager
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --yes) auto_yes=1; shift ;;
-      --force-hermes-rebuild) force_rebuild=1; auto_yes=1; shift ;;
       --recreate-hermes) recreate=1; auto_yes=1; shift ;;
       --remote) remote_spec="${2:-}"; [[ -n "$remote_spec" ]] || die "--remote requires user@host"; shift 2 ;;
       -h|--help) cmd_workspace_repair_help; return 0 ;;
       *) die "Unknown ws repair flag: $1" ;;
     esac
   done
-  [[ "$force_rebuild$recreate" != "11" ]] || die "Use only one of --recreate-hermes and --force-hermes-rebuild"
   if [[ -n "$remote_spec" ]]; then
     local args=(repair)
     [[ "$auto_yes" == "1" ]] && args+=(--yes)
-    [[ "$force_rebuild" == "1" ]] && args+=(--force-hermes-rebuild)
     [[ "$recreate" == "1" ]] && args+=(--recreate-hermes)
     workspace_remote_workspace_cmd "$remote_spec" "${args[@]}"
     return $?
@@ -6306,36 +5332,25 @@ workspace_repair() {
     err "Could not expose LiteLLM to OpenShell"
     return 1
   }
-  if [[ "$recreate" == "1" ]]; then
-    workspace_recreate_hermes || return 1
-  elif [[ "$force_rebuild" == "1" ]] || workspace_hermes_mcp_config_drift_detected; then
+  if workspace_hermes_legacy; then
+    SPARK_WORKSPACE_MODEL_SERVER_READY=1 workspace_start || return 1
+    warn "Hermes still runs on NemoHermes; to replace it: $(workspace_hermes_legacy_hint)"
+    cmd_workspace_doctor --verbose
+    return
+  fi
+  if [[ "$recreate" == "1" || "$(workspace_hermes_phase)" == "Error" ]]; then
     if [[ "$auto_yes" != "1" ]]; then
-      is_interactive || die "Hermes MCP config drift requires confirmation" "Run: spark ws repair --yes"
-      confirm "Rebuild Hermes from its registered NemoClaw state?" || return 1
+      is_interactive || die "The Hermes sandbox must be created again" "Run: spark ws repair --yes"
+      confirm "Create the Hermes sandbox again, keeping its data?" || return 1
     fi
-    if [[ "$force_rebuild" == "1" ]]; then
-      warn "Forced Hermes rebuild requested; rebuilding from registered state"
-    else
-      warn "Hermes MCP config drift detected; rebuilding from registered state"
-    fi
-    local rebuild_args=(--yes)
-    [[ "$force_rebuild" == "1" ]] && rebuild_args+=(--force)
-    nemohermes_rebuild_with_workspace_env "${rebuild_args[@]}" || {
-      if [[ "$force_rebuild" == "1" ]]; then
-        err "Forced Hermes rebuild failed"
-      else
-        err "Hermes transactional rebuild stopped because its backup was incomplete"
-        printf "    If losing unrecoverable Hermes state is acceptable, run:\n"
-        printf "    spark ws repair --yes --force-hermes-rebuild\n"
-        printf "    n8n and its database are not rebuilt by this command.\n"
-      fi
-      return 1
-    }
-  else
-    nemohermes hermes doctor --fix >/dev/null 2>&1 || true
+    workspace_hermes_recreate || return 1
+  elif ! workspace_hermes_container_name >/dev/null; then
+    err "There is no Hermes sandbox" "Run: spark ws setup"
+    return 1
   fi
   SPARK_WORKSPACE_MODEL_SERVER_READY=1 workspace_start || return 1
-  workspace_configure_hermes_runtime || {
+  model=$(workspace_read_env HERMES_MODEL 2>/dev/null || printf 'main')
+  workspace_hermes_apply_settings "$model" || {
     err "Could not reconcile Hermes runtime configuration"
     return 1
   }
@@ -6387,11 +5402,11 @@ cmd_workspace_health() {
   else
     workspace_status_item "Hermes Vikunja API bridge" workspace_hermes_vikunja_proxy_running
   fi
-  workspace_status_item "Hermes dashboard proxy" workspace_hermes_dashboard_proxy_running
+  workspace_status_item "Hermes sign-in" workspace_hermes_login_ready
   workspace_status_item "LiteLLM Hermes route" workspace_litellm_model_routed
   workspace_status_item "Hermes model" workspace_model_running "$model"
-  workspace_status_item "Hermes/NemoClaw" workspace_hermes_running
-  workspace_status_item "NemoHermes inference route" workspace_hermes_inference_route_ready
+  workspace_status_item "Hermes sandbox" workspace_hermes_running
+  workspace_status_item "Hermes inference route" workspace_hermes_inference_route_ready
 }
 
 cmd_workspace_logs() {
@@ -6419,7 +5434,7 @@ cmd_workspace_logs() {
     gateway)
       gateway_logs -f ;;
     hermes)
-      nemohermes hermes logs 2>/dev/null || nemohermes logs 2>/dev/null || die "Could not read Hermes logs" ;;
+      workspace_hermes_logs || die "Could not read Hermes logs" ;;
     *) die "Unknown workspace log target: $target" ;;
   esac
 }
@@ -6442,7 +5457,10 @@ workspace_backup_payload_files() {
     super-productivity) printf '%s\n' super-productivity-electron.tgz supersync.sql ;;
     vikunja) printf '%s\n' vikunja.zip vikunja.sql ;;
   esac
-  printf '%s\n' n8n.sql hermes-snapshot.status nemoclaw-backup.status
+  printf '%s\n' n8n.sql hermes-snapshot.status
+  # NemoHermes backups hold a status; the others hold the data itself.
+  [[ -z "${2:-}" || ! -e "${2}/hermes.zip" ]] || printf 'hermes.zip\n'
+  [[ -z "${2:-}" || ! -e "${2}/nemoclaw-backup.status" ]] || printf 'nemoclaw-backup.status\n'
 }
 
 workspace_backup_write_checksums() {
@@ -6453,7 +5471,7 @@ workspace_backup_write_checksums() {
     [[ -s "${dir}/${file}" ]] || return 1
     hash=$(workspace_sha256_file "${dir}/${file}") || return 1
     printf '%s  %s\n' "$hash" "$file" >> "$checksums"
-  done < <(workspace_backup_payload_files "$task_manager")
+  done < <(workspace_backup_payload_files "$task_manager" "$dir")
   chmod 600 "$checksums"
 }
 
@@ -6467,11 +5485,11 @@ workspace_backup_verify_checksums() {
       END { exit !found }
     ' "$checksums" \
       || { warn "Checksum entry missing: ${required}"; failures=$((failures + 1)); }
-  done < <(workspace_backup_payload_files "$task_manager")
+  done < <(workspace_backup_payload_files "$task_manager" "$dir")
   while read -r expected file; do
     [[ "$expected" =~ ^[0-9a-fA-F]{64}$ && "$file" =~ ^[A-Za-z0-9._-]+$ ]] \
       || { warn "Invalid checksum entry: ${file:-missing-file}"; failures=$((failures + 1)); continue; }
-    workspace_backup_payload_files "$task_manager" | grep -Fxq "$file" \
+    workspace_backup_payload_files "$task_manager" "$dir" | grep -Fxq "$file" \
       || { warn "Unexpected checksum entry: ${file}"; failures=$((failures + 1)); continue; }
     [[ -f "${dir}/${file}" ]] \
       || { warn "Checksum target missing: ${file}"; failures=$((failures + 1)); continue; }
@@ -6493,7 +5511,8 @@ workspace_backup_verify() {
   [[ -n "$task_manager" ]] || task_manager=vikunja
   workspace_task_manager_valid "$task_manager" || { err "Backup task manager missing or invalid"; return 1; }
   workspace_file_mode_is "$dir" 700 || { warn "Backup directory mode must be 0700"; failures=$((failures + 1)); }
-  status_keys="WORKSPACE_CONFIG_STATUS N8N_DB_STATUS HERMES_SNAPSHOT_STATUS NEMOCLAW_BACKUP_ALL_STATUS CHECKSUMS_STATUS"
+  status_keys="WORKSPACE_CONFIG_STATUS N8N_DB_STATUS HERMES_SNAPSHOT_STATUS CHECKSUMS_STATUS"
+  ! grep -q '^NEMOCLAW_BACKUP_ALL_STATUS=' "$manifest" || status_keys="$status_keys NEMOCLAW_BACKUP_ALL_STATUS"
   if [[ "$task_manager" == "super-productivity" ]]; then
     status_keys="$status_keys SUPER_PRODUCTIVITY_ELECTRON_STATUS SUPERSYNC_DB_STATUS"
   elif [[ "$task_manager" == "vikunja" ]]; then
@@ -6514,9 +5533,14 @@ workspace_backup_verify() {
   fi
   [[ -s "${dir}/n8n.sql" ]] || { warn "n8n.sql missing or empty"; failures=$((failures + 1)); }
   [[ -s "${dir}/hermes-snapshot.status" ]] || { warn "hermes-snapshot.status missing or empty"; failures=$((failures + 1)); }
-  [[ -s "${dir}/nemoclaw-backup.status" ]] || { warn "nemoclaw-backup.status missing or empty"; failures=$((failures + 1)); }
+  if grep -q '^NEMOCLAW_BACKUP_ALL_STATUS=' "$manifest"; then
+    [[ -s "${dir}/nemoclaw-backup.status" ]] || { warn "nemoclaw-backup.status missing or empty"; failures=$((failures + 1)); }
+  else
+    python3 -I -c 'import sys, zipfile; sys.exit(zipfile.ZipFile(sys.argv[1]).testzip() is not None)' \
+      "${dir}/hermes.zip" 2>/dev/null || { warn "hermes.zip missing or damaged"; failures=$((failures + 1)); }
+  fi
   [[ -s "${dir}/checksums.sha256" ]] || { warn "checksums.sha256 missing or empty"; failures=$((failures + 1)); }
-  for file in manifest.env checksums.sha256 $(workspace_backup_payload_files "$task_manager"); do
+  for file in manifest.env checksums.sha256 $(workspace_backup_payload_files "$task_manager" "$dir"); do
     [[ -e "${dir}/${file}" ]] && workspace_file_mode_is "${dir}/${file}" 600 \
       || { warn "${file} mode must be 0600"; failures=$((failures + 1)); }
   done
@@ -6573,17 +5597,14 @@ cmd_workspace_backup() {
   workspace_compose exec -T -e "PGPASSWORD=$(workspace_read_env DB_POSTGRESDB_PASSWORD)" postgres pg_dump -U n8n n8n > "$dir/n8n.sql" 2>/dev/null \
     && { printf 'N8N_DB_STATUS=ok\n' >> "$manifest"; info "Backed up n8n Postgres"; } \
     || { printf 'N8N_DB_STATUS=failed\n' >> "$manifest"; warn "Could not dump n8n Postgres"; failures=$((failures + 1)); }
-  if command -v nemohermes >/dev/null 2>&1; then
-    nemohermes hermes snapshot create >/dev/null 2>&1 \
-      && { printf 'HERMES_SNAPSHOT_STATUS=ok\n' >> "$manifest"; printf 'ok\n' > "$dir/hermes-snapshot.status"; info "Created Hermes snapshot"; } \
-      || { printf 'HERMES_SNAPSHOT_STATUS=failed\n' >> "$manifest"; warn "Could not create Hermes snapshot"; failures=$((failures + 1)); }
-    nemohermes backup-all >/dev/null 2>&1 \
-      && { printf 'NEMOCLAW_BACKUP_ALL_STATUS=ok\n' >> "$manifest"; printf 'ok\n' > "$dir/nemoclaw-backup.status"; info "Backed up NemoClaw registry"; } \
-      || { printf 'NEMOCLAW_BACKUP_ALL_STATUS=failed\n' >> "$manifest"; warn "Could not run nemohermes backup-all"; failures=$((failures + 1)); }
+  if workspace_hermes_backup "$dir"; then
+    printf 'HERMES_SNAPSHOT_STATUS=ok\n' >> "$manifest"
+    printf 'ok\n' > "$dir/hermes-snapshot.status"
+    info "Backed up Hermes"
+    [[ ! -f "$dir/nemoclaw-backup.status" ]] || printf 'NEMOCLAW_BACKUP_ALL_STATUS=ok\n' >> "$manifest"
   else
-    printf 'HERMES_SNAPSHOT_STATUS=missing-nemohermes\n' >> "$manifest"
-    printf 'NEMOCLAW_BACKUP_ALL_STATUS=missing-nemohermes\n' >> "$manifest"
-    warn "NemoHermes not installed; Hermes backup skipped"
+    printf 'HERMES_SNAPSHOT_STATUS=failed\n' >> "$manifest"
+    warn "Could not back up Hermes"
     failures=$((failures + 1))
   fi
   workspace_backup_write_checksums "$dir" "$task_manager" \
@@ -6593,10 +5614,6 @@ cmd_workspace_backup() {
   umask "$old_umask"
   printf "\n  Backup: %s\n\n" "$dir"
   [[ "$failures" -eq 0 ]] || return 1
-}
-
-workspace_require_nemohermes() {
-  command -v nemohermes >/dev/null 2>&1 || die "NemoHermes not installed" "Run: spark ws setup"
 }
 
 workspace_trim() {
@@ -7361,7 +6378,7 @@ workspace_tailscale_https_urls_ready() {
     *) workspace_http_ready "${task_url%/}/api/v1/info" || return 1 ;;
   esac
   workspace_http_ready "${n8n%/}/healthz" &&
-    workspace_hermes_dashboard_ready_at "$hermes"
+    { ! workspace_hermes_publishable || workspace_hermes_dashboard_ready_at "$hermes"; }
 }
 
 workspace_vikunja_private_url_ready() {
@@ -7820,7 +6837,8 @@ workspace_tailscale_service_host_advertised() {
   json=$(workspace_tailscale_status_json 2>/dev/null || true)
   if [[ -z "$json" ]]; then
     out=$(tailscale serve get-config --all 2>/dev/null || tailscale serve status --json 2>/dev/null || tailscale serve status 2>/dev/null || true)
-    [[ "$out" == *"svc:n8n"* && "$out" == *"svc:hermes"* ]] || return 1
+    [[ "$out" == *"svc:n8n"* ]] || return 1
+    ! workspace_hermes_publishable || [[ "$out" == *"svc:hermes"* ]] || return 1
     workspace_task_manager_hosted || return 0
     [[ "$out" == *"svc:${WORKSPACE_TASK_MANAGER_SERVICE}"* ]]
     return $?
@@ -7830,7 +6848,8 @@ workspace_tailscale_service_host_advertised() {
     return $?
   fi
   out=$(tailscale serve get-config --all 2>/dev/null || tailscale serve status --json 2>/dev/null || tailscale serve status 2>/dev/null || true)
-  [[ "$out" == *"svc:n8n"* && "$out" == *"svc:hermes"* ]] || return 1
+  [[ "$out" == *"svc:n8n"* ]] || return 1
+  ! workspace_hermes_publishable || [[ "$out" == *"svc:hermes"* ]] || return 1
   workspace_task_manager_hosted || return 0
   [[ "$out" == *"svc:${WORKSPACE_TASK_MANAGER_SERVICE}"* ]]
 }
@@ -7872,9 +6891,11 @@ workspace_tailscale_service_target_private() {
 
 workspace_tailscale_services_local_configured_from_output() {
   local out="$1"
-  [[ "$out" == *"svc:n8n"* && "$out" == *"svc:hermes"* ]] &&
+  [[ "$out" == *"svc:n8n"* ]] &&
     workspace_tailscale_service_target_private "$out" n8n "$WORKSPACE_N8N_PORT" &&
-    workspace_tailscale_service_target_private "$out" hermes "$WORKSPACE_HERMES_TAILSCALE_PROXY_PORT" &&
+    { ! workspace_hermes_publishable ||
+      { [[ "$out" == *"svc:hermes"* ]] &&
+        workspace_tailscale_service_target_private "$out" hermes "$(workspace_hermes_serve_port)"; }; } &&
     ! printf '%s\n' "$out" | grep -Eq "0[.]0[.]0[.]0:(${WORKSPACE_TASK_MANAGER_PORT}|${WORKSPACE_N8N_PORT}|${WORKSPACE_HERMES_PORT}|${WORKSPACE_HERMES_TAILSCALE_PROXY_PORT})|[[]::[]]:(${WORKSPACE_TASK_MANAGER_PORT}|${WORKSPACE_N8N_PORT}|${WORKSPACE_HERMES_PORT}|${WORKSPACE_HERMES_TAILSCALE_PROXY_PORT})" || return 1
   workspace_task_manager_hosted || return 0
   [[ "$out" == *"svc:${WORKSPACE_TASK_MANAGER_SERVICE}"* ]] &&
@@ -7894,120 +6915,10 @@ workspace_hermes_api_ready_at() {
     workspace_http_ready "${base_url%/}/v1/models"
 }
 
-workspace_hermes_local_api_ready() {
-  workspace_hermes_api_ready_at "http://127.0.0.1:${WORKSPACE_HERMES_LOCAL_PORT}"
-}
-
 workspace_hermes_private_url_ready() {
   local url
   url=$(workspace_read_env HERMES_URL 2>/dev/null || true)
   workspace_hermes_dashboard_ready_at "$url"
-}
-
-workspace_hermes_container_name() {
-  local containers
-  command -v docker >/dev/null 2>&1 || return 1
-  containers=$(docker ps -a --filter label=openshell.ai/sandbox-name=hermes --format '{{.Names}}' 2>/dev/null || true)
-  if [[ -z "$containers" ]]; then
-    containers=$(docker ps -a --filter name=hermes --format '{{.Names}}' 2>/dev/null || true)
-  fi
-  # OpenShell with workspaces names it openshell-<workspace>--hermes-<id>.
-  printf '%s\n' "$containers" | grep -E "^(${WORKSPACE_HERMES_CONTAINER}|openshell-([a-z0-9_.-]+--)?hermes-)" | head -n 1
-}
-
-workspace_hermes_mcp_config_drift_detected() {
-  local container logs
-  command -v docker >/dev/null 2>&1 || return 1
-  container=$(workspace_hermes_container_name 2>/dev/null || true)
-  [[ -n "$container" ]] || return 1
-  logs=$(docker logs --tail 200 "$container" 2>&1 || true)
-  grep -F "HERMES_MCP_CONFIG_DRIFT" <<< "$logs" >/dev/null
-}
-
-workspace_hermes_mcp_config_consistent() {
-  ! workspace_hermes_mcp_config_drift_detected
-}
-
-workspace_hermes_forwards_ready() {
-  local out
-  command -v openshell >/dev/null 2>&1 || return 1
-  # NemoHermes now runs "openshell forward service", which the list omits.
-  pgrep -f "forward service hermes .*--target-port ${WORKSPACE_HERMES_PORT} " >/dev/null 2>&1 &&
-    pgrep -f "forward service hermes .*--target-port ${WORKSPACE_HERMES_LOCAL_PORT} " >/dev/null 2>&1 && return 0
-  out=$(openshell forward list 2>/dev/null || true)
-  grep -E "hermes[[:space:]]+127[.]0[.]0[.]1[[:space:]]+${WORKSPACE_HERMES_PORT}.*running" <<< "$out" >/dev/null &&
-    grep -E "hermes[[:space:]]+127[.]0[.]0[.]1[[:space:]]+${WORKSPACE_HERMES_LOCAL_PORT}.*running" <<< "$out" >/dev/null
-}
-
-workspace_hermes_running_container_name() {
-  local container
-  container=$(workspace_hermes_container_name 2>/dev/null || true)
-  [[ -n "$container" ]] || return 1
-  docker ps --format '{{.Names}}' 2>/dev/null | grep -Fx "$container"
-}
-
-workspace_restore_hermes_container_name() {
-  local current sandbox_name sandbox_id expected
-  current=$(workspace_hermes_container_name 2>/dev/null || true)
-  [[ "$current" == "$WORKSPACE_HERMES_CONTAINER" ]] || return 0
-  sandbox_name=$(docker inspect --format '{{index .Config.Labels "openshell.ai/sandbox-name"}}' "$current" 2>/dev/null || true)
-  sandbox_id=$(docker inspect --format '{{index .Config.Labels "openshell.ai/sandbox-id"}}' "$current" 2>/dev/null || true)
-  [[ "$sandbox_name" == "hermes" && -n "$sandbox_id" ]] || return 1
-  expected="openshell-${sandbox_name}-${sandbox_id}"
-  docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$expected" && return 1
-  docker rename "$current" "$expected" >/dev/null 2>&1
-}
-
-workspace_hermes_agent_gateway_running() {
-  local out
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  out=$(NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes status 2>/dev/null || true)
-  [[ "$out" == *"Hermes Agent: running"* ]]
-}
-
-workspace_ensure_hermes_agent_gateway() {
-  local attempt
-  workspace_hermes_agent_gateway_running && return 0
-  NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes connect --probe-only >/dev/null 2>&1 || true
-  for ((attempt = 1; attempt <= 5; attempt++)); do
-    workspace_hermes_agent_gateway_running && return 0
-    sleep 1
-  done
-  NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes exec -- sh -lc \
-    'nohup hermes gateway run </dev/null >/tmp/hermes-gateway.log 2>&1 &' >/dev/null 2>&1 || return 1
-  for ((attempt = 1; attempt <= 30; attempt++)); do
-    workspace_hermes_agent_gateway_running && return 0
-    sleep 1
-  done
-  return 1
-}
-
-workspace_start_hermes_private_proxy() {
-  local attempt
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  workspace_hermes_mcp_config_drift_detected && return 1
-  if workspace_hermes_private_url_ready && workspace_hermes_local_api_ready; then
-    return 0
-  fi
-  workspace_restore_hermes_container_name || return 1
-  NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes start >/dev/null 2>&1 || true
-  NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes recover >/dev/null 2>&1 || \
-    NEMOCLAW_SANDBOX_NAME=hermes nemohermes recover >/dev/null 2>&1 || true
-  workspace_hermes_local_api_ready || workspace_ensure_hermes_agent_gateway || true
-  if command -v openshell >/dev/null 2>&1; then
-    workspace_hermes_private_url_ready || openshell forward start --background "$WORKSPACE_HERMES_PORT" hermes >/dev/null 2>&1 || true
-    workspace_hermes_local_api_ready || openshell forward start --background "$WORKSPACE_HERMES_LOCAL_PORT" hermes >/dev/null 2>&1 || true
-  fi
-  for ((attempt = 1; attempt <= 30; attempt++)); do
-    workspace_hermes_private_url_ready && workspace_hermes_local_api_ready && return 0
-    sleep 1
-  done
-  return 1
-}
-
-workspace_pause_hermes_private_proxy() {
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes stop >/dev/null 2>&1
 }
 
 workspace_tailscale_services_configured() {
@@ -8050,69 +6961,13 @@ workspace_model_running() {
   [[ "$(model_server_state "$model")" == *"running"* ]]
 }
 
-workspace_hermes_running() {
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  nemohermes hermes status >/dev/null 2>&1 || nemohermes status >/dev/null 2>&1
-}
-
-workspace_hermes_nemoclaw_configured() {
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  [[ "$(workspace_read_env HERMES_DASHBOARD_PORT 2>/dev/null || true)" == "$WORKSPACE_HERMES_PORT" ]] &&
-    [[ "$(workspace_read_env HERMES_POLICY_TIER 2>/dev/null || true)" == "restricted" ]] &&
-    workspace_hermes_local_api_ready &&
-    workspace_hermes_private_url_ready
-}
-
-workspace_hermes_doctor_ready() {
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  workspace_hermes_running &&
-    workspace_hermes_local_api_ready &&
-    workspace_hermes_inference_route_ready
-}
-
-workspace_hermes_inference_route_ready() {
-  local litellm_model out
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  litellm_model=$(workspace_read_env HERMES_MODEL 2>/dev/null || true)
-  [[ -n "$litellm_model" ]] || return 1
-  out=$(NEMOCLAW_SANDBOX_NAME=hermes nemohermes inference get --json 2>/dev/null || \
-    NEMOCLAW_SANDBOX_NAME=hermes nemohermes inference get 2>/dev/null || true)
-  [[ "$out" == *"$litellm_model"* ]] &&
-    [[ "$out" == *"compatible"* || "$out" == *"custom"* || "$out" == *"OpenAI"* ]]
-}
-
-workspace_hermes_config_model_ready() {
-  local expected="${1:-}" key out value
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  [[ -n "$expected" ]] || expected=$(workspace_read_env HERMES_MODEL 2>/dev/null || true)
-  [[ -n "$expected" ]] || return 1
-  for key in model.default _nemoclaw_upstream.model; do
-    out=$(NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes config get \
-      --key "$key" --format json 2>/dev/null || true)
-    value=$(printf '%s\n' "$out" | jq -er 'select(type == "string")' 2>/dev/null || true)
-    [[ "$value" == "$expected" ]] || return 1
-  done
-}
-
-workspace_hermes_dashboard_url_ready() {
-  local out expected
-  command -v nemohermes >/dev/null 2>&1 || return 1
-  expected=$(workspace_read_env HERMES_URL 2>/dev/null || true)
-  workspace_hermes_private_url_ready || return 1
-  out=$(NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes dashboard-url --quiet 2>/dev/null || \
-    NEMOCLAW_SANDBOX_NAME=hermes nemohermes hermes dashboard-url 2>/dev/null || true)
-  [[ -n "$out" ]] || return 1
-  [[ -n "$expected" && "$out" == *"$expected"* ]] && return 0
-  printf '%s\n' "$out" | grep -Eq "https?://(127[.]0[.]0[.]1|localhost|\[::1\]):${WORKSPACE_HERMES_PORT}(/|[[:space:]]|$)"
-}
-
 cmd_workspace_doctor_help() {
   cat <<EOF
 
   ${BOLD}Usage:${NC} spark ws doctor [--strict] [--verbose] [--json|--quiet] [--model MODEL] [--remote user@host]
 
   Read-only workspace diagnosis. Checks config, secrets, Compose, Postgres, the
-  selected task manager, n8n, private access, LiteLLM, and Hermes/NemoClaw.
+  selected task manager, n8n, private access, LiteLLM, and Hermes.
 
   ${BOLD}Flags:${NC}
     --verbose           Show every check instead of the area summary only.
@@ -8213,7 +7068,6 @@ cmd_workspace_doctor() {
   workspace_doctor_check "Compose uses private host bindings only" workspace_compose_uses_loopback_ports
 
   workspace_doctor_section "Resilience" "spark ws repair --yes"
-  workspace_doctor_check "Hermes MCP configuration matches NemoClaw registry" workspace_hermes_mcp_config_consistent
   workspace_doctor_check "Hermes OpenShell forwards are alive" workspace_hermes_forwards_ready
 
   workspace_doctor_section "Identity & recovery" "spark ws setup"
@@ -8318,27 +7172,13 @@ cmd_workspace_doctor() {
   workspace_doctor_check "LiteLLM exposes Hermes model route" workspace_litellm_model_routed
   workspace_doctor_check "LiteLLM Hermes route completes smoke request" workspace_litellm_model_smoke
   workspace_doctor_check "Hermes model running: ${model:-none}" workspace_model_running "$model"
-  workspace_doctor_check "Hermes/NemoClaw running" workspace_hermes_running
-  workspace_doctor_check "NemoHermes maintained release installed" workspace_nemohermes_maintained_release
-  workspace_doctor_check "Hermes NemoClaw uses restricted policy and private dashboard/API ports" workspace_hermes_nemoclaw_configured
-  workspace_doctor_check "Hermes local API is reachable" workspace_hermes_local_api_ready
-  workspace_doctor_check "NemoHermes sandbox doctor passes" workspace_hermes_doctor_ready
-  workspace_doctor_check "NemoHermes inference route uses selected LiteLLM model" workspace_hermes_inference_route_ready
-  workspace_doctor_check "Hermes config model matches selected LiteLLM route" workspace_hermes_config_model_ready
-  workspace_doctor_check "Hermes model supports automatic tool calling" model_server_tool_calling_ready "$model"
-  workspace_doctor_check "Hermes context fits the effective vLLM context" workspace_model_context_ready "$model"
-  workspace_doctor_check "Hermes output and reasoning limits are configured" workspace_hermes_runtime_config_ready
-  workspace_doctor_check "Hermes CLI uses the balanced local-model tool profile" workspace_hermes_cli_toolsets_ready
-  workspace_doctor_check "Hermes web search is ready" workspace_hermes_web_ready
-  workspace_doctor_check "Hermes session store supports deletion" workspace_hermes_session_delete_ready
-  if [[ "$task_manager" == "super-productivity" ]]; then
-    workspace_doctor_check "Hermes reaches the Super Productivity API" workspace_hermes_super_productivity_api_ready
-  elif [[ "$task_manager" == "todoist" ]]; then
-    workspace_doctor_check "Hermes reaches the Todoist API" workspace_hermes_todoist_api_ready
+  if workspace_hermes_legacy; then
+    workspace_doctor_check "Hermes running (NemoHermes install, not migrated)" workspace_hermes_running
+    workspace_doctor_check "Hermes local API is reachable" workspace_hermes_local_api_ready
+    workspace_doctor_check "Hermes dashboard URL is reachable" workspace_hermes_private_status_url_ready
   else
-    workspace_doctor_check "Hermes reaches Vikunja as bot-hermes" workspace_hermes_vikunja_api_ready
+    workspace_doctor_hermes_checks "$model" "$task_manager"
   fi
-  workspace_doctor_check "Hermes dashboard URL is reachable" workspace_hermes_dashboard_url_ready
   if [[ "$strict_mode" == "1" ]]; then
     workspace_doctor_section "Production" "pin workspace image versions, then run spark ws setup"
     workspace_doctor_check "Compose image refs are pinned for production" workspace_compose_images_pinned
@@ -8670,13 +7510,17 @@ cmd_workspace_setup_help() {
   ${BOLD}Usage:${NC} spark ws setup [flags]
 
   Installs/reconciles the private workspace: Vikunja, Super Productivity, or
-  Todoist, plus n8n, shared Postgres, and Hermes/NemoClaw.
+  Todoist, plus n8n, shared Postgres, and Hermes.
 
   ${BOLD}Flags:${NC}
     --check                     Read-only validation; no files, containers, or Funnel changes.
     -y, --yes                   Accept other safe defaults; task-manager selection is still required.
     --remote user@host          Run setup on a configured remote host.
     --model MODEL               Hermes model; selected from spark list data when omitted.
+    --hermes-password-file FILE Password of the Hermes sign-in (first line, 8 characters or more).
+                                Without one, Hermes is not published on Tailscale.
+    --hermes-user NAME          User of the Hermes sign-in; "hermes" by default.
+    --migrate-hermes            Replace a NemoHermes install, copying chats and skills.
     --task-manager NAME         vikunja, super-productivity, or todoist; required when non-interactive.
     --tailscale-mode services   Prefer HTTPS names for local services; Todoist exposes n8n/hermes only.
     --tailscale-mode ports      Fallback: MagicDNS host + separate ports bound to Tailscale IP.
@@ -8720,7 +7564,7 @@ cmd_workspace_help() {
     containers  Show raw workspace container state
     logs        Follow task-manager, SuperSync/Electron, n8n, Postgres, Hermes, or gateway logs
     doctor      Read-only workspace check
-    backup      Back up config, task-manager data, n8n, Hermes, and NemoClaw state
+    backup      Back up config, task-manager data, n8n, and Hermes
 
   Use ${BOLD}spark ws <command> --help${NC} on commands with options.
 
@@ -8729,6 +7573,9 @@ cmd_workspace_help() {
     --yes                       Accept safe defaults
     --remote user@host          Run workspace setup on a configured remote host
     --model MODEL               Hermes model; must match spark list data
+    --hermes-password-file FILE Password of the Hermes sign-in
+    --hermes-user NAME          User of the Hermes sign-in
+    --migrate-hermes            Replace a NemoHermes install
     --task-manager NAME         vikunja, super-productivity, or todoist
     --tailscale-mode services|ports
                                 default = services; ports = MagicDNS + ports

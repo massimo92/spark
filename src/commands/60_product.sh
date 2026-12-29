@@ -137,56 +137,7 @@ nemohermes_export_workspace_env() {
 }
 
 nemohermes_rebuild_with_workspace_env() {
-  (nemohermes_export_workspace_env || exit 1; nemohermes hermes rebuild "$@")
-}
-
-# Update NemoHermes first: a rebuild uses the Hermes version that the installed
-# NemoHermes pins. Its installer normally rebuilds the sandbox too.
-nemohermes_update_with_workspace_env() {
-  workspace_start_hermes_for_update || return 1
-  (nemohermes_export_workspace_env || exit 1; workspace_update_nemohermes_if_needed) || return 1
-  hash -r
-  workspace_hermes_sandbox_current || nemohermes_rebuild_with_workspace_env --yes
-}
-
-docker_image_update_available() {
-  local image="$1" local_digests remote_output remote_digest
-  command -v docker >/dev/null 2>&1 || return 2
-  local_digests=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" 2>/dev/null) || return 0
-  [[ -n "$local_digests" ]] || return 0
-  remote_output=$(docker buildx imagetools inspect "$image" 2>/dev/null) || return 2
-  remote_digest=$(printf '%s\n' "$remote_output" | awk '$1 == "Digest:" { print $2; exit }')
-  if [[ -z "$remote_digest" && "$remote_output" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-    remote_digest="$remote_output"
-  fi
-  [[ "$remote_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 2
-  printf '%s\n' "$local_digests" | grep -Fq "@${remote_digest}" && return 1
-  return 0
-}
-
-super_productivity_latest_version() {
-  command -v curl >/dev/null 2>&1 || return 1
-  curl -fsSL --max-time 8 \
-    https://api.github.com/repos/super-productivity/super-productivity/releases/latest 2>/dev/null \
-    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-    | head -1
-}
-
-workspace_update_super_productivity_release() {
-  local version="$1" tag model human_user human_email n8n_email
-  tag="${version#v}"
-  model=$(workspace_main_model 2>/dev/null || true)
-  human_user=$(workspace_read_env N8N_OWNER_FIRST_NAME 2>/dev/null || true)
-  human_email=$(workspace_read_env SUPER_PRODUCTIVITY_USER_EMAIL 2>/dev/null || true)
-  n8n_email=$(workspace_read_env N8N_BASIC_AUTH_USER 2>/dev/null || true)
-  [[ -n "$version" && -n "$model" && -n "$human_user" && -n "$human_email" && -n "$n8n_email" ]] || return 1
-  SPARK_WORKSPACE_SUPER_PRODUCTIVITY_VERSION="$version" \
-  SPARK_WORKSPACE_SUPERSYNC_IMAGE="spark/supersync:${tag}" \
-  SPARK_WORKSPACE_SUPER_PRODUCTIVITY_ELECTRON_IMAGE="spark/super-productivity-electron:${tag}" \
-  SPARK_WORKSPACE_VIKUNJA_USERNAME="$human_user" \
-  SPARK_WORKSPACE_VIKUNJA_EMAIL="$human_email" \
-  SPARK_WORKSPACE_N8N_EMAIL="$n8n_email" \
-    workspace_setup --yes --task-manager super-productivity --model "$model"
+  (nemohermes_export_workspace_env || exit 1; nemohermes hermes rebuild)
 }
 
 cmd_update_help() {
@@ -201,14 +152,14 @@ Targets may be combined:
   --postgresql        Workspace PostgreSQL image
   --task-manager      Workspace task-manager images
   --n8n               Workspace n8n image
-  --nemohermes        NemoHermes sandbox
+  --hermes            Hermes sandbox (--nemohermes is the old name)
   --all               Every managed component
 EOF
 }
 
 cmd_update() {
   local selected_all=1 selected_spark=0 selected_ngc=0 selected_gateway=0
-  local selected_postgres=0 selected_task=0 selected_n8n=0 selected_nemohermes=0
+  local selected_postgres=0 selected_task=0 selected_n8n=0 selected_hermes=0
   local did_update=0 image_check_rc=0
   local spark_update=0 spark_remote_version=""
   local ngc_update=0 current_ngc="" current_tag="" latest_tag=""
@@ -217,7 +168,7 @@ cmd_update() {
   local postgres_image="" task_image="" n8n_image="" sp_sync_image=""
   local task_current_version="" task_latest_version="" task_update_kind=""
   local task_services=()
-  local nemohermes_update=0 nemohermes_check_rc=0 nemohermes_sandbox_rc=0
+  local hermes_update=0
   local update_count=0 workspace_images_updated=0
 
   if [[ $# -gt 0 ]]; then
@@ -231,7 +182,7 @@ cmd_update() {
       --postgresql|--postgres) selected_postgres=1 ;;
       --task-manager) selected_task=1 ;;
       --n8n) selected_n8n=1 ;;
-      --nemohermes) selected_nemohermes=1 ;;
+      --hermes|--nemohermes) selected_hermes=1 ;;
       --all) selected_all=1 ;;
       -h|--help) cmd_update_help; return 0 ;;
       *) die "Unknown update target: $1" "Run: spark update --help" ;;
@@ -371,21 +322,19 @@ cmd_update() {
     fi
   fi
 
-  if [[ "$selected_all" -eq 1 || "$selected_nemohermes" -eq 1 ]]; then
-    if command -v nemohermes >/dev/null 2>&1; then
-      workspace_nemohermes_update_available || nemohermes_check_rc=$?
-      workspace_hermes_sandbox_current || nemohermes_sandbox_rc=$?
-      if [[ "$nemohermes_check_rc" -eq 0 || "$nemohermes_sandbox_rc" -eq 1 ]]; then
-        nemohermes_update=1
-      elif [[ "$nemohermes_check_rc" -eq 1 ]]; then
-        info "NemoHermes is up to date"
+  if [[ "$selected_all" -eq 1 || "$selected_hermes" -eq 1 ]] && workspace_configured; then
+    if workspace_hermes_legacy; then
+      warn "Hermes still runs on NemoHermes, which Spark no longer updates; to replace it: $(workspace_hermes_legacy_hint)"
+    elif workspace_hermes_container_name >/dev/null; then
+      if workspace_hermes_image_current; then
+        info "Hermes is up to date (${WORKSPACE_HERMES_RELEASE})"
       else
-        warn "Could not check latest NemoHermes version"
+        hermes_update=1
       fi
     fi
   fi
 
-  update_count=$(( spark_update + ngc_update + gateway_update + postgres_update + task_update + n8n_update + nemohermes_update ))
+  update_count=$(( spark_update + ngc_update + gateway_update + postgres_update + task_update + n8n_update + hermes_update ))
   printf "\n  Available update actions:\n"
   if [[ "$update_count" -eq 0 ]]; then
     printf "    none\n"
@@ -412,7 +361,7 @@ cmd_update() {
     fi
   fi
   [[ "$n8n_update" -eq 1 ]] && printf "    - n8n image: %s\n" "$n8n_image"
-  [[ "$nemohermes_update" -eq 1 ]] && printf "    - NemoHermes: update available\n"
+  [[ "$hermes_update" -eq 1 ]] && printf "    - Hermes: %s\n" "$WORKSPACE_HERMES_RELEASE"
   printf "\n"
 
   if [[ "$spark_update" -eq 1 ]] && confirm "Update spark CLI to v${spark_remote_version}?"; then
@@ -476,13 +425,11 @@ cmd_update() {
       || err "Failed to restart workspace compose"
   fi
 
-  if [[ "$nemohermes_update" -eq 1 ]] && confirm "Update NemoHermes sandbox?"; then
-    if nemohermes_update_with_workspace_env; then
-      info "NemoHermes sandbox updated"
-      info "Reapply the Spark settings for Hermes: spark ws repair"
+  if [[ "$hermes_update" -eq 1 ]] && confirm "Update Hermes? Its data is copied and it restarts."; then
+    if workspace_hermes_recreate; then
+      info "Hermes updated"
     else
-      err "Failed to update NemoHermes sandbox"
-      warn "NemoHermes rebuild used workspace inference env; if this sandbox points to an external provider, export its provider key and rerun"
+      err "Failed to update Hermes"
     fi
     did_update=1
   fi
@@ -558,6 +505,7 @@ EOF
     else
       docker rm -f "$CONTAINER_NAME" "$GATEWAY_CONTAINER" >/dev/null 2>&1 || true
     fi
+    workspace_hermes_uninstall "$dry_run"
     gateway_database_remove "$purge" "$dry_run" || true
     if workspace_configured; then
       if [[ "$dry_run" == "1" ]]; then
@@ -746,7 +694,7 @@ cmd_help() {
     gateway          Manage authenticated LiteLLM, providers, OAuth and private node access
     reinstall        Remove Spark state and run setup again
     uninstall        Remove Spark-managed runtime/config/data
-    update [targets] Check and apply only real Spark, model, gateway, workspace, and NemoHermes updates
+    update [targets] Check and apply only real Spark, model, gateway, workspace, and Hermes updates
     config           Configure Spark settings (TUI or direct flags)
     architecture     Show developer architecture map and invariants
     version          Show the installed Spark version

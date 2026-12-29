@@ -23,6 +23,7 @@ MODULES=(
   "src/commands/30_status_doctor.sh"
   "src/commands/40_setup.sh"
   "src/commands/50_workspace.sh"
+  "src/commands/51_workspace_hermes.sh"
   "src/commands/57_metrics.sh"
   "src/commands/60_product.sh"
   "src/lib/70_gateway_update.sh"
