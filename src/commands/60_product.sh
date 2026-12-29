@@ -79,7 +79,8 @@ cmd_models() {
 }
 
 # Export the workspace inference settings that NemoHermes needs to recreate the
-# sandbox. Call it in a subshell: it exports the gateway key.
+# sandbox. Call it in a subshell: it exports the gateway key and sets the umask,
+# because NemoHermes rejects build files that the group can write.
 nemohermes_export_workspace_env() {
   local compatible_api_key base_url model configured_model dashboard_port policy_tier chat_ui_url
 
@@ -131,6 +132,7 @@ nemohermes_export_workspace_env() {
   [[ -n "$model" ]] && env_args+=("NEMOCLAW_MODEL=${model}")
   [[ -n "$chat_ui_url" ]] && env_args+=("CHAT_UI_URL=${chat_ui_url}")
 
+  umask 022
   export COMPATIBLE_API_KEY="$compatible_api_key" "${env_args[@]}"
 }
 
