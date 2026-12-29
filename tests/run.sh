@@ -1008,7 +1008,6 @@ Latest maintained version: 0.0.78
 Update available:         no}"
     fi
     exit "${FAKE_NEMOHERMES_UPDATE_CHECK_EXIT:-0}" ;;
-  *"update --help"*) echo "${FAKE_NEMOHERMES_UPDATE_HELP:-}" ;;
   --version) echo "${FAKE_NEMOHERMES_VERSION:-}" ;;
   *"update --yes"*)
     [[ -n "${FAKE_NEMOHERMES_UPDATE_MARKER:-}" ]] && : > "$FAKE_NEMOHERMES_UPDATE_MARKER"
@@ -11932,15 +11931,22 @@ test_update_installs_nemohermes_before_rebuilding_sandbox() {
   make_nemohermes_workspace_env "${tmp}/home"
   make_nemoclaw_clone "$tmp" "${tmp}/home" 2026-12-14T00:00:00Z 2026-08-05T00:00:00Z
   printf '{"sandboxes":{"hermes":{"nemoclawVersion":"0.1.0"}}}\n' > "${tmp}/home/.nemoclaw/sandboxes.json"
+  # The installer refuses the maintained release unless it is named explicitly.
+  mv "${fake_bin}/curl" "${fake_bin}/curl-default"
+  cat > "${fake_bin}/curl" <<'EOF'
+#!/usr/bin/env bash
+[[ "$*" == *"https://www.nvidia.com/nemoclaw.sh"* ]] || exec curl-default "$@"
+echo 'echo "installer ${NEMOCLAW_AGENT} ${NEMOCLAW_INSTALL_TAG} ${NEMOCLAW_NON_INTERACTIVE}" >> "$FAKE_NEMOHERMES_FILE"'
+EOF
+  chmod +x "${fake_bin}/curl"
   printf 'y\n' | HOME="${tmp}/home" PATH="${fake_bin}:$PATH" \
     SPARK_NEMOCLAW_REPO_URL="file://${tmp}/nemoclaw" FAKE_NEMOHERMES_FILE="${tmp}/nemohermes.log" \
     FAKE_NEMOHERMES_UPDATE_CHECK=$'Current NemoHermes version: 0.1.0\nLatest maintained version: 0.0.148\nUpdate available:         no' \
-    FAKE_NEMOHERMES_UPDATE_HELP='[--check] [--fresh] [--allow-downgrade] [--yes|-y]' \
     FAKE_NEMOHERMES_VERSION='nemohermes v0.0.148' \
     "$SPARK" update --nemohermes >/dev/null 2>&1
-  calls=$(grep -E '^(update --yes|hermes rebuild)' "${tmp}/nemohermes.log" || true)
+  calls=$(grep -E '^(installer|update --yes|hermes rebuild)' "${tmp}/nemohermes.log" || true)
   rm -rf "$tmp"
-  [[ "$calls" == $'update --yes --fresh --allow-downgrade\nhermes rebuild --yes' ]]
+  [[ "$calls" == $'installer hermes v0.0.148 1\nhermes rebuild --yes' ]]
 }
 
 test_update_rebuilds_sandbox_only_when_another_nemohermes_built_it() {
