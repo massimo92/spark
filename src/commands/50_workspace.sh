@@ -3743,14 +3743,18 @@ workspace_nemohermes_clone_outdated() {
   [[ "${installed% *}" != "${maintained% *}" ]] && (( ${maintained#* } > ${installed#* } ))
 }
 
+workspace_nemohermes_check_value() {
+  awk -v label="$1" '$0 ~ label { print $NF; exit }' <<< "$2"
+}
+
 # Returns 0 when an update is available, 1 when there is none, 2 when unknown.
 workspace_nemohermes_update_available() {
   local out answer current latest clone_rc=0
   command -v nemohermes >/dev/null 2>&1 || return 1
   out=$(nemohermes update --check 2>/dev/null) || return 2
-  answer=$(awk '/Update available:/ { print $NF; exit }' <<< "$out")
-  current=$(awk '/Current .* version:/ { print $NF; exit }' <<< "$out")
-  latest=$(awk '/Latest maintained version:/ { print $NF; exit }' <<< "$out")
+  answer=$(workspace_nemohermes_check_value "Update available:" "$out")
+  current=$(workspace_nemohermes_check_value "Current .* version:" "$out")
+  latest=$(workspace_nemohermes_check_value "Latest maintained version:" "$out")
   [[ "$answer" != "yes" ]] || return 0
   [[ "$answer" == "no" || "$answer" == "unknown" ]] || return 2
   [[ "$answer" != "no" || "$current" != "$latest" ]] || return 1
@@ -3771,9 +3775,24 @@ workspace_hermes_sandbox_current() {
   [[ "${built#v}" == "${current#v}" ]]
 }
 
+# NemoHermes and its installer refuse the maintained release when the installed
+# version number is higher. The installer accepts it when it is named explicitly,
+# but "nemohermes update" drops that setting, so call the installer directly.
+workspace_install_nemohermes_release() {
+  local out latest
+  out=$(nemohermes update --check 2>/dev/null) || return 1
+  if [[ "$(workspace_nemohermes_check_value "Update available:" "$out")" == "yes" ]]; then
+    nemohermes update --yes
+    return $?
+  fi
+  latest=$(workspace_nemohermes_check_value "Latest maintained version:" "$out")
+  [[ "$latest" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || return 1
+  curl -fsSL --proto '=https' --proto-redir '=https' "$NEMOCLAW_INSTALLER_URL" |
+    NEMOCLAW_INSTALL_TAG="v${latest}" bash
+}
+
 workspace_update_nemohermes_if_needed() {
-  local check_rc update_rc help flag log="${WORKSPACE_CONFIG_DIR}/nemohermes-update.log"
-  local -a flags=(--yes)
+  local check_rc update_rc log="${WORKSPACE_CONFIG_DIR}/nemohermes-update.log"
   command -v nemohermes >/dev/null 2>&1 || return 1
   if workspace_nemohermes_update_available; then
     :
@@ -3783,17 +3802,12 @@ workspace_update_nemohermes_if_needed() {
     return 1
   fi
   warn "Updating NemoHermes to the maintained release; this can take several minutes (log: ${log})"
-  # NemoHermes refuses to update when its own version check sees nothing newer.
-  help=$(nemohermes update --help 2>/dev/null || true)
-  for flag in --fresh --allow-downgrade; do
-    [[ "$help" != *"$flag"* ]] || flags+=("$flag")
-  done
   mkdir -p "$WORKSPACE_CONFIG_DIR" && : > "$log" && chmod 600 "$log" || return 1
   if NEMOCLAW_AGENT=hermes \
     NEMOCLAW_NON_INTERACTIVE=1 \
     NEMOCLAW_YES=1 \
     NEMOCLAW_CONFIRM_LEGACY_MANAGED_RECREATE="${NEMOCLAW_CONFIRM_LEGACY_MANAGED_RECREATE:-[\"hermes\"]}" \
-    nemohermes update "${flags[@]}" >"$log" 2>&1; then
+    workspace_install_nemohermes_release >"$log" 2>&1; then
     return 0
   else
     update_rc=$?
@@ -4714,7 +4728,7 @@ workspace_setup_hermes() {
     if workspace_update_nemohermes_if_needed; then
       :
     else
-      setup_fail "NemoHermes update failed; run nemohermes update --yes manually"
+      setup_fail "NemoHermes update failed; run spark update --nemohermes"
       return 0
     fi
     if workspace_hermes_running; then
