@@ -11999,7 +11999,13 @@ test_hermes_is_not_published_before_its_sign_in_works() {
     workspace_hermes_auth_required() { [[ "$on" == 1 ]] || { [[ "$on" == after ]] && grep -q restart "$log"; }; }
     on=1; : > "$log"; workspace_hermes_enforce_login && [[ ! -s "$log" ]] || exit 1
     on=after; workspace_hermes_enforce_login && [[ "$(xargs < "$log")" == "configure restart" ]] || exit 2
-    on=0; ! workspace_hermes_enforce_login 2>/dev/null || exit 3
+    on=0
+    (
+      workspace_hermes_prepare_login() { return 0; }
+      workspace_hermes_prepare_publishing 1 || true
+      echo published >> "$log"
+    ) >/dev/null 2>&1
+    ! grep -q published "$log" || exit 3
   ' _ "$SPARK" "${tmp}/log" || rc=$?
   rm -rf "$tmp"
   [[ "$rc" -eq 0 ]] || { printf 'case %s\n' "$rc"; return 1; }

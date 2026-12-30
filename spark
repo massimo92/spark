@@ -17398,7 +17398,7 @@ workspace_hermes_enforce_login() {
   ! workspace_hermes_legacy && workspace_hermes_dashboard_local_ready || return 0
   ! workspace_hermes_auth_required || return 0
   workspace_configure_hermes_login && workspace_hermes_restart_dashboard && workspace_hermes_auth_required ||
-    { err "Could not turn on the Hermes sign-in"; return 1; }
+    die "Could not turn on the Hermes sign-in, so it was not published" "Run: spark ws repair"
 }
 
 # --- Processes and ports -----------------------------------------------------
@@ -17931,7 +17931,7 @@ workspace_hermes_prepare_publishing() {
   fi
   if workspace_hermes_prepare_login; then
     workspace_hermes_enforce_login
-    return
+    return 0
   fi
   # Without a password a migration would leave Hermes without its address.
   if workspace_hermes_legacy; then
