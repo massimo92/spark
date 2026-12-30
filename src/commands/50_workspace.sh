@@ -3219,6 +3219,10 @@ workspace_configure_tailscale() {
   json=$(workspace_tailscale_status_json 2>/dev/null || true)
   if [[ -n "$json" ]] && workspace_tailscale_capmap_available "$json"; then
     missing=$(workspace_tailscale_missing_services "$json" || true)
+    if [[ -n "$missing" && "$check_only" != "1" ]] && workspace_tailscale_publish_missing "$missing"; then
+      missing=""
+      json=$(workspace_tailscale_status_json 2>/dev/null || true)
+    fi
     if [[ -n "$missing" ]]; then
       [[ "$check_only" == "1" ]] || workspace_tailscale_mark_error missing-service
       if [[ "$check_only" != "1" ]] && workspace_tailscale_verify_services_after_hitl "$tailnet" "$missing" "$auto_yes"; then
@@ -6526,7 +6530,7 @@ workspace_update_tailscale() {
 workspace_tailscale_service_specs() {
   workspace_task_manager_hosted && printf '%s 443\n' "$WORKSPACE_TASK_MANAGER_SERVICE"
   printf 'n8n 443\n'
-  printf 'hermes 443\n'
+  ! workspace_hermes_publishable || printf 'hermes 443\n'
 }
 
 workspace_tailscale_status_json() {
@@ -6572,6 +6576,29 @@ workspace_tailscale_missing_services() {
 $(workspace_tailscale_service_specs)
 EOF
   return "$missing"
+}
+
+# Tailscale lists a service as approved only while this machine publishes it. So
+# publish the missing ones and look again before asking for an approval.
+workspace_tailscale_publish_missing() {
+  local entry service port log json attempt attempts="${SPARK_WORKSPACE_TAILSCALE_PUBLISH_ATTEMPTS:-10}"
+  log=$(mktemp -d) || return 1
+  while IFS= read -r entry; do
+    service="${entry%%:*}"
+    case "$service" in
+      hermes) port=$(workspace_hermes_serve_port) ;;
+      n8n) port="$WORKSPACE_N8N_PORT" ;;
+      *) port="$WORKSPACE_TASK_MANAGER_PORT" ;;
+    esac
+    workspace_tailscale_serve_launch_bg "svc:${service}" "http://127.0.0.1:${port}" "$log/rc" "$log/out" </dev/null
+  done <<< "$1"
+  rm -rf "$log"
+  for ((attempt = 1; attempt <= attempts; attempt++)); do
+    json=$(workspace_tailscale_status_json 2>/dev/null || true)
+    [[ -z "$json" ]] || ! workspace_tailscale_missing_services "$json" >/dev/null || return 0
+    [[ "$attempt" -eq "$attempts" ]] || sleep 1
+  done
+  return 1
 }
 
 workspace_tailscale_missing_services_summary() {

@@ -680,6 +680,15 @@ workspace_hermes_login_enforced() {
   ! workspace_hermes_login_ready || workspace_hermes_auth_required
 }
 
+# Hermes may be running without the sign-in that was just saved. Turn it on
+# before Tailscale publishes Hermes.
+workspace_hermes_enforce_login() {
+  ! workspace_hermes_legacy && workspace_hermes_dashboard_local_ready || return 0
+  ! workspace_hermes_auth_required || return 0
+  workspace_configure_hermes_login && workspace_hermes_restart_dashboard && workspace_hermes_auth_required ||
+    die "Could not turn on the Hermes sign-in, so it was not published" "Run: spark ws repair"
+}
+
 # --- Processes and ports -----------------------------------------------------
 
 # The main process of the sandbox starts a process again when it ends. Wait for
@@ -1209,6 +1218,7 @@ workspace_hermes_prepare_publishing() {
     return
   fi
   if workspace_hermes_prepare_login; then
+    workspace_hermes_enforce_login
     return 0
   fi
   # Without a password a migration would leave Hermes without its address.
