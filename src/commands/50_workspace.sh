@@ -4741,6 +4741,11 @@ workspace_setup() {
   if [[ -n "${SPARK_WORKSPACE_POSTGRES_IMAGE:-}" || -n "${SPARK_WORKSPACE_VIKUNJA_IMAGE:-}" || -n "${SPARK_WORKSPACE_SUPER_PRODUCTIVITY_ELECTRON_IMAGE:-}" || -n "${SPARK_WORKSPACE_SUPERSYNC_IMAGE:-}" || -n "${SPARK_WORKSPACE_N8N_IMAGE:-}" || -n "${SPARK_WORKSPACE_TAILSCALE_MODE:-}" ]]; then
     setup_overrides=1
   fi
+  # A healthy workspace still has work to do when these are given.
+  if [[ -n "${SPARK_WORKSPACE_HERMES_USER:-}" || -n "${SPARK_WORKSPACE_HERMES_PASSWORD_FILE:-}" ]] ||
+    { [[ "${SPARK_WORKSPACE_HERMES_MIGRATE:-0}" == "1" ]] && workspace_hermes_legacy; }; then
+    setup_overrides=1
+  fi
   if [[ "$check_only" != "1" && "$setup_overrides" == "0" && -n "$existing_model" ]] && workspace_configured; then
     if workspace_doctor_passes_quiet "$existing_model"; then
       info "Workspace already configured"
