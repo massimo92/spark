@@ -256,6 +256,8 @@ client_scope() {
   workspace_set_env_key() { gateway_env_set "$1" "$2" "$WORKSPACE_ENV_FILE"; }
   workspace_hermes_running() { return 1; }
   workspace_hermes_running_container_name() { return 1; }
+  # A NemoHermes install is rebuilt; the Spark sandbox only needs a new key in OpenShell.
+  workspace_hermes_legacy() { return 0; }
   gateway_sync_clients
   [[ "$(workspace_read_env COMPATIBLE_API_KEY)" == external-key ]]
   gateway_env_set HERMES_LITELLM_BASE_URL http://127.0.0.1:4000/v1 "$WORKSPACE_ENV_FILE"
@@ -273,6 +275,11 @@ client_scope() {
   rm "$SPARK_CONFIG_DIR/rebuilt"
   gateway_sync_clients
   [[ ! -f "$SPARK_CONFIG_DIR/rebuilt" ]]
+  workspace_hermes_legacy() { return 1; }
+  openshell() { printf 'spark-litellm openai 1 1\n'; }
+  workspace_hermes_ensure_inference_provider() { touch "$SPARK_CONFIG_DIR/provider-updated"; }
+  gateway_sync_clients
+  [[ -f "$SPARK_CONFIG_DIR/provider-updated" && ! -f "$SPARK_CONFIG_DIR/rebuilt" ]]
 }
 verified_access() {
   gateway_prepare_runtime vllm

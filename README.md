@@ -402,7 +402,7 @@ The workspace is optional. It installs a private agent environment:
 - Vikunja, Super Productivity, or Todoist for tasks (selected on every interactive setup; changing it fully removes the previous local manager after verification)
 - n8n for automations
 - Postgres for data
-- Hermes/NemoClaw for agent runtime
+- Hermes, in an OpenShell sandbox, as agent runtime
 - Tailscale for private access
 
 With Vikunja, Hermes uses its REST API as the human-owned `bot-hermes`. With
@@ -487,31 +487,49 @@ stores them.
 
 Use `spark ws doctor --strict` before treating it as production-ready.
 Recovery is intentionally manual: Spark does not install a periodic repair job,
-user systemd service, or `linger`. `spark ws doctor` checks Hermes/NemoClaw MCP
-state and both OpenShell forwards. `spark repair --yes` repairs the model server
-(selected model, LiteLLM, `main`, and the OCR). `spark ws repair --yes` calls that
-base repair without the OCR, then repairs Hermes and the workspace proxies; when MCP state drifted,
-it uses NemoHermes' transactional rebuild and reapplies the configured
-task-manager access. It does not delete n8n data.
-If a broken sandbox cannot be backed up, repair stops rather than lose Hermes
-state. `--force-hermes-rebuild` is the explicit last resort; it can lose
-unrecoverable Hermes state, but still does not recreate n8n or its database.
+user job for it. `spark repair --yes` repairs the model server (selected model,
+LiteLLM, `main`, and the OCR). `spark ws repair --yes` calls that base repair
+without the OCR, then repairs Hermes and the workspace proxies, and reapplies
+the task-manager access. It does not delete n8n data.
 
-A new OpenShell release may be unable to start a sandbox that an older release
-created. `spark ws repair --recreate-hermes` then creates Hermes again: it checks
-the newest NemoHermes backup, saves the old container as the Docker image
-`spark-hermes-backup:<time>`, removes the sandbox, onboards a new one, and restores
-chats, memories, skills, and scheduled jobs. It also turns off the Hermes setting
-that deletes chats idle for 90 days. If a step fails, run it again. The
-old OpenShell database stays in the workspace `backups` directory. The image and
-that directory can contain credentials, so do not share them.
+### Hermes
 
-`spark update --nemohermes` installs the maintained NemoHermes release (the
-upstream `lkg` tag), which pins the Hermes version, and then rebuilds the sandbox
-if the installer did not. NemoHermes can only back up a running sandbox, so the
-command starts Hermes first and stops if it cannot. It compares commit dates when version numbers disagree,
-because an untagged NemoClaw clone can report a higher version with older code.
-Afterwards run `spark ws repair` to reapply Spark's Hermes settings.
+Spark runs a fixed Hermes release from its official image in an OpenShell
+sandbox named `hermes-spark`. The sandbox cannot reach the Internet except for
+web search and the task manager, and the model key stays in OpenShell. A small
+main process restarts Hermes if it ends. Each port is kept open by a systemd
+user service (`spark-hermes-forward-<port>`), so it needs `linger` to work after
+a reboot without a login.
+
+Hermes asks for a user and password itself, in the web and in its apps:
+
+```bash
+spark ws setup --hermes-password-file FILE [--hermes-user NAME]
+```
+
+Spark stores only a hash of the password. Without a password Hermes is not
+published on Tailscale. Run the command again to change it.
+
+`spark update --hermes` moves to the release that this Spark version pins: it
+copies the data, creates the sandbox again and goes back to the previous image
+if the new one does not work. OpenShell cannot start a sandbox whose container
+was removed or ended by itself; `spark ws repair --yes` then creates it again
+with the same data. `spark ws backup` saves the archive that `hermes backup`
+writes. `spark uninstall` stops the sandbox and keeps it.
+
+### Hermes installed with NemoHermes
+
+Earlier versions of Spark used NemoHermes. That install keeps working and Spark
+no longer updates it. To replace it:
+
+```bash
+spark ws setup --migrate-hermes --hermes-password-file FILE
+```
+
+Spark copies chats, memories, skills and scheduled jobs into the new sandbox and
+leaves the old one stopped. If the migration fails, the old one starts again.
+The new sandbox does not have the extra NemoClaw protections, such as the guard
+of the configuration files.
 
 ## Recovery
 

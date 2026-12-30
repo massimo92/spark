@@ -324,13 +324,18 @@ gateway_sync_clients() {
   # Rebuild only a running managed sandbox whose token is stale. Rebuild reads
   # the private workspace env; arbitrary external endpoints are not changed.
   # NemoHermes status can return success for a stopped/error sandbox.
-  if command -v nemohermes >/dev/null 2>&1 && [[ -n "$(workspace_hermes_running_container_name 2>/dev/null || true)" ]]; then
+  if workspace_hermes_legacy && command -v nemohermes >/dev/null 2>&1 &&
+    [[ -n "$(workspace_hermes_running_container_name "$WORKSPACE_HERMES_LEGACY_SANDBOX" 2>/dev/null || true)" ]]; then
     local digest marker="${SPARK_CONFIG_DIR}/hermes-gateway-token.sha256"
     digest=$(printf '%s' "$key" | shasum -a 256 | awk '{print $1}')
     if [[ ! -f "$marker" || "$(cat "$marker")" != "$digest" ]]; then
       nemohermes_rebuild_with_workspace_env >/dev/null 2>&1 || { err 'Could not update Hermes gateway authentication'; return 1; }
       printf '%s\n' "$digest" > "$marker"; chmod 600 "$marker"
     fi
+  elif command -v openshell >/dev/null 2>&1 &&
+    openshell provider list 2>/dev/null | grep -Eq "^${WORKSPACE_HERMES_INFERENCE_PROVIDER}[[:space:]]"; then
+    # OpenShell holds the key, so Hermes does not need to be rebuilt.
+    workspace_hermes_ensure_inference_provider || { err 'Could not update Hermes gateway authentication'; return 1; }
   fi
 }
 gateway_auth_command() {
