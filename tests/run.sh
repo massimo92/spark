@@ -6430,7 +6430,7 @@ test_workspace_setup_healthy_fast_path_no_mutation() {
   : > "${tmp}/compose.log"
   : > "${tmp}/nemohermes.log"
   set +e
-  out=$(HOME="${tmp}/home" PATH="${fake_bin}:$PATH" SPARK_BACKEND=vllm \
+  out=$(SPARK_WORKSPACE_HERMES_PASSWORD_FILE='' HOME="${tmp}/home" PATH="${fake_bin}:$PATH" SPARK_BACKEND=vllm \
     FAKE_TAILSCALE_STATUS_EXIT=0 FAKE_NAMES='spark-litellm\n' \
     FAKE_COMPOSE_SERVICES='postgres\nvikunja\nn8n\n' \
     FAKE_COMPOSE_FILE="${tmp}/compose.log" FAKE_NEMOHERMES_FILE="${tmp}/nemohermes.log" \
@@ -6470,7 +6470,7 @@ test_workspace_setup_repairs_compose_drift_without_hermes_onboard() {
   : > "${tmp}/compose.log"
   : > "${tmp}/nemohermes.log"
   set +e
-  out=$(HOME="${tmp}/home" PATH="${fake_bin}:$PATH" SPARK_BACKEND=vllm \
+  out=$(SPARK_WORKSPACE_HERMES_PASSWORD_FILE='' HOME="${tmp}/home" PATH="${fake_bin}:$PATH" SPARK_BACKEND=vllm \
     FAKE_TAILSCALE_STATUS_EXIT=0 FAKE_NAMES='spark-litellm\n' \
     FAKE_COMPOSE_SERVICES='postgres\nvikunja\nn8n\n' \
     FAKE_COMPOSE_FILE="${tmp}/compose.log" FAKE_NEMOHERMES_FILE="${tmp}/nemohermes.log" \
@@ -11957,6 +11957,38 @@ test_setup_migrates_nemohermes_when_asked() {
     [[ -n "$saved" ]] || { printf '%s\n' "$out" | tail -n 30; return 1; }
 }
 
+# The real case: NemoHermes in a workspace where every check passes.
+test_setup_migrates_a_healthy_nemohermes_workspace() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local tmp mode out before serve='svc:tasks 127.0.0.1:3456\nsvc:n8n 127.0.0.1:5678\nsvc:hermes 127.0.0.1:'
+  local -a vars args
+  for mode in plain migrate broken; do
+    tmp=$(mktemp -d); make_fake_bin "${tmp}/bin"; make_cached_model "${tmp}/home" "Org/Alpha"
+    SPARK_WORKSPACE_HERMES_PASSWORD_FILE='' FAKE_HERMES_SANDBOXES=hermes \
+      FAKE_TAILSCALE_SERVE_CONFIG="${serve}18790" fake_hermes_setup "$tmp" >/dev/null || true
+    : > "${tmp}/tailscale.log"
+    vars=(FAKE_HERMES_SANDBOXES=hermes FAKE_HERMES_SESSIONS=3 'FAKE_NAMES=spark-litellm\n'
+      'FAKE_COMPOSE_SERVICES=postgres\nvikunja\nn8n\n' FAKE_TAILSCALE_STATUS_EXIT=0 SPARK_BACKEND=vllm
+      'FAKE_MANAGED=spark-vllm-alpha\tOrg/Alpha\t8000\t1.0\t1.0\t0.0\n'
+      "FAKE_TAILSCALE_FILE=${tmp}/tailscale.log" "HOME=${tmp}/home" "PATH=${tmp}/bin:$PATH")
+    case "$mode" in
+      plain) vars+=(SPARK_WORKSPACE_HERMES_PASSWORD_FILE= "FAKE_TAILSCALE_SERVE_CONFIG=${serve}18790") ;;
+      broken) vars+=(FAKE_HERMES_PHASE=Error "FAKE_TAILSCALE_SERVE_CONFIG=${serve}18789") ;;
+      *) vars+=("FAKE_TAILSCALE_SERVE_CONFIG=${serve}18789") ;;
+    esac
+    args=(--task-manager vikunja --yes)
+    [[ "$mode" == plain ]] || args+=(--migrate-hermes)
+    out=$(env "${vars[@]}" "$SPARK" ws setup "${args[@]}" 2>&1 || true)
+    before=$(grep 'service=svc:hermes' "${tmp}/tailscale.log" | tail -n 1 || true)
+    rm -rf "$tmp"
+    case "$mode" in
+      plain) [[ "$out" == *"Workspace already configured"* ]] ;;
+      migrate) [[ "$out" == *"Hermes migrated: 3 chats"* && "$before" == *":18789" ]] ;;
+      broken) [[ "$out" == *"NemoHermes keeps running"* && "$before" == *":18790" ]] ;;
+    esac || { printf '%s: %s\n%s\n' "$mode" "$before" "$out"; return 1; }
+  done
+}
+
 test_migration_that_loses_chats_keeps_nemohermes() {
   command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
   local tmp out openshell
@@ -12488,6 +12520,7 @@ run_test "Hermes without a password is not published" test_hermes_without_passwo
 run_test "Hermes keeps only the password hash" test_hermes_keeps_only_the_password_hash
 run_test "workspace setup leaves a NemoHermes Hermes alone" test_setup_leaves_a_nemohermes_hermes_alone
 run_test "workspace setup migrates NemoHermes when asked" test_setup_migrates_nemohermes_when_asked
+run_test "workspace setup migrates a healthy NemoHermes workspace" test_setup_migrates_a_healthy_nemohermes_workspace
 run_test "Hermes migration that loses chats keeps NemoHermes" test_migration_that_loses_chats_keeps_nemohermes
 run_test "Hermes recreation goes back when the new one fails" test_hermes_recreation_goes_back_when_the_new_one_fails
 run_test "update recreates Hermes only for a new release" test_update_recreates_hermes_only_for_a_new_release

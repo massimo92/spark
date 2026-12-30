@@ -1251,7 +1251,11 @@ workspace_setup_hermes() {
   if workspace_hermes_legacy; then
     workspace_hermes_migrate ||
       { workspace_set_env_key HERMES_ONBOARD_STATUS manual
-        setup_fail "Could not migrate Hermes; NemoHermes keeps running"; return 0; }
+        setup_fail "Could not migrate Hermes; NemoHermes keeps running"
+        # Tailscale already points to the new Hermes: point it back.
+        SPARK_WORKSPACE_HERMES_MIGRATE=0
+        workspace_configure_tailscale "$tailnet" 0 "" 1
+        return 0; }
   elif ! workspace_hermes_container_name >/dev/null; then
     workspace_hermes_build_image &&
       workspace_hermes_create_sandbox "$(workspace_hermes_image_tag)" &&
