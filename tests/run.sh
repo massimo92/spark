@@ -17,6 +17,7 @@ export SPARK_ACCEL="${SPARK_ACCEL:-cuda-unified}"
 SPARK_WORKSPACE_HERMES_PASSWORD_FILE=$(mktemp)
 printf 'test-password-123\n' > "$SPARK_WORKSPACE_HERMES_PASSWORD_FILE"
 export SPARK_WORKSPACE_HERMES_PASSWORD_FILE
+export SPARK_WORKSPACE_TAILSCALE_PUBLISH_ATTEMPTS=1
 export SPARK_WORKSPACE_HERMES_START_ATTEMPTS=1
 export SPARK_WORKSPACE_HERMES_CREATE_ATTEMPTS=3
 
@@ -924,6 +925,9 @@ case "${1:-}" in
       exit "${FAKE_TAILSCALE_GET_CONFIG_EXIT:-0}"
     fi
     [[ "${2:-}" == "status" ]] && exit 0
+    # Tailscale approves a service only once this machine publishes it.
+    [[ -n "${FAKE_TAILSCALE_PUBLISHED_JSON:-}" && "$*" == *"--service=svc:hermes"* ]] &&
+      printf '%s\n' "$FAKE_TAILSCALE_PUBLISHED_JSON" > "$FAKE_TAILSCALE_STATUS_JSON_FILE"
     [[ -n "${FAKE_TAILSCALE_SERVE_STDERR:-}" ]] && printf '%s\n' "${FAKE_TAILSCALE_SERVE_STDERR}" >&2
     exit "${FAKE_TAILSCALE_SERVE_EXIT:-0}" ;;
   funnel)
@@ -6837,7 +6841,8 @@ test_workspace_setup_reports_missing_tailscale_services_hitl() {
     [[ "$out" == *"Tailscale Services not registered/authorized: hermes:443"* ]] &&
     [[ "$env" == *"WORKSPACE_TAILSCALE_MODE=manual"* ]] &&
     [[ "$env" == *"WORKSPACE_TAILSCALE_LAST_ERROR=missing-service"* ]] &&
-    [[ "$tailscale_calls" != *"serve --bg --service=svc:"* ]]
+    [[ "$tailscale_calls" == *"serve --bg --service=svc:hermes "* ]] &&
+    [[ "$tailscale_calls" != *"serve --bg --service=svc:n8n "* ]]
 }
 
 test_workspace_setup_yes_does_not_fallback_when_services_disabled() {
@@ -11957,6 +11962,49 @@ test_setup_migrates_nemohermes_when_asked() {
     [[ -n "$saved" ]] || { printf '%s\n' "$out" | tail -n 30; return 1; }
 }
 
+# Without a password setup withdraws Hermes, and Tailscale then drops the approval.
+test_setting_the_password_later_publishes_hermes() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local tmp first out calls config host='{"MagicDNSSuffix":"test-tailnet.ts.net.","Self":{"Tags":["tag:spark"],"CapMap":{"service-host":[{'
+  local others='"svc:tasks":["100.64.0.7"],"svc:n8n":["100.64.0.8"]'
+  tmp=$(mktemp -d); make_fake_bin "${tmp}/bin"; make_cached_model "${tmp}/home" "Org/Alpha"
+  printf '%s%s}]}}}\n' "$host" "$others" > "${tmp}/status.json"
+  first=$(SPARK_WORKSPACE_HERMES_PASSWORD_FILE='' FAKE_TAILSCALE_STATUS_JSON_FILE="${tmp}/status.json" \
+    fake_hermes_setup "$tmp" || true)
+  : > "${tmp}/tailscale.log"
+  out=$(FAKE_TAILSCALE_STATUS_JSON_FILE="${tmp}/status.json" \
+    FAKE_TAILSCALE_PUBLISHED_JSON="${host}${others},\"svc:hermes\":[\"100.64.0.9\"]}]}}}" \
+    fake_hermes_setup "$tmp" || true)
+  calls=$(cat "${tmp}/tailscale.log")
+  config=$(cat "${tmp}/home/.fake-openshell/config.json")
+  rm -rf "$tmp"
+  [[ "$first" == *"will not be published"* && "$first" != *"must be created/approved"* ]] &&
+    [[ "$out" == *"Tailscale Services configured"* && "$out" != *"must be created/approved"* ]] &&
+    [[ "$calls" == *"--service=svc:hermes --https=443 --yes http://127.0.0.1:18789"* ]] &&
+    jq -e '.dashboard.basic_auth.password_hash != null' <<< "$config" >/dev/null ||
+    { printf '%s\n----\n%s\n----\n%s\n' "$first" "$out" "$calls"; return 1; }
+}
+
+# A sign-in that cannot be turned on must keep Hermes off Tailscale.
+test_hermes_is_not_published_before_its_sign_in_works() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local tmp rc=0
+  tmp=$(mktemp -d); make_fake_bin "${tmp}/bin"
+  HOME="${tmp}/home" PATH="${tmp}/bin:$PATH" bash -c '
+    source "$1"; set +e; log="$2"
+    workspace_hermes_legacy() { return 1; }
+    workspace_hermes_dashboard_local_ready() { return 0; }
+    workspace_configure_hermes_login() { echo configure >> "$log"; }
+    workspace_hermes_restart_dashboard() { echo restart >> "$log"; }
+    workspace_hermes_auth_required() { [[ "$on" == 1 ]] || { [[ "$on" == after ]] && grep -q restart "$log"; }; }
+    on=1; : > "$log"; workspace_hermes_enforce_login && [[ ! -s "$log" ]] || exit 1
+    on=after; workspace_hermes_enforce_login && [[ "$(xargs < "$log")" == "configure restart" ]] || exit 2
+    on=0; ! workspace_hermes_enforce_login 2>/dev/null || exit 3
+  ' _ "$SPARK" "${tmp}/log" || rc=$?
+  rm -rf "$tmp"
+  [[ "$rc" -eq 0 ]] || { printf 'case %s\n' "$rc"; return 1; }
+}
+
 # The real case: NemoHermes in a workspace where every check passes.
 test_setup_migrates_a_healthy_nemohermes_workspace() {
   command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
@@ -12520,6 +12568,8 @@ run_test "Hermes without a password is not published" test_hermes_without_passwo
 run_test "Hermes keeps only the password hash" test_hermes_keeps_only_the_password_hash
 run_test "workspace setup leaves a NemoHermes Hermes alone" test_setup_leaves_a_nemohermes_hermes_alone
 run_test "workspace setup migrates NemoHermes when asked" test_setup_migrates_nemohermes_when_asked
+run_test "setting the password later publishes Hermes" test_setting_the_password_later_publishes_hermes
+run_test "Hermes is not published before its sign-in works" test_hermes_is_not_published_before_its_sign_in_works
 run_test "workspace setup migrates a healthy NemoHermes workspace" test_setup_migrates_a_healthy_nemohermes_workspace
 run_test "Hermes migration that loses chats keeps NemoHermes" test_migration_that_loses_chats_keeps_nemohermes
 run_test "Hermes recreation goes back when the new one fails" test_hermes_recreation_goes_back_when_the_new_one_fails
