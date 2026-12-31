@@ -477,6 +477,34 @@ workspace_configure_hermes_model() {
     model.default "$(workspace_hermes_json_string "$1")"
 }
 
+# The IANA time zone of this machine, such as Europe/Madrid. The link also covers
+# macOS. Anything that does not look like a zone ("n/a", a path) is skipped.
+workspace_host_timezone() {
+  local etc="${1:-/etc}" zone link
+  link=$(readlink "${etc}/localtime" 2>/dev/null || true)
+  for zone in \
+    "$(timedatectl show -p Timezone --value 2>/dev/null || true)" \
+    "$(head -n 1 "${etc}/timezone" 2>/dev/null || true)" \
+    "${link##*/zoneinfo/}"; do
+    [[ "$zone" =~ ^[A-Z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$ ]] || continue
+    printf '%s\n' "$zone"
+    return 0
+  done
+  return 1
+}
+
+# The sandbox runs in UTC, so scheduled tasks would run at another hour. A zone
+# that Hermes already has is a choice of the user, and Spark keeps it.
+workspace_configure_hermes_timezone() {
+  local current zone
+  current=$(workspace_hermes_config_json) || return 1
+  ! jq -e '(.timezone // "") != ""' <<< "$current" >/dev/null 2>&1 || return 0
+  zone=$(workspace_host_timezone) ||
+    { warn "Time zone of this machine not found; Hermes keeps its own"; return 0; }
+  workspace_hermes_config_set timezone "$(workspace_hermes_json_string "$zone")" &&
+    info "Hermes uses the time zone of this machine: ${zone}"
+}
+
 workspace_configure_hermes_cli_toolsets() {
   local current toolsets
   current=$(workspace_hermes_config_json) || return 1
@@ -969,6 +997,7 @@ workspace_hermes_apply_settings() {
     workspace_hermes_set_inference_route "$model" &&
     workspace_configure_hermes_model "$model" &&
     workspace_configure_hermes_runtime &&
+    workspace_configure_hermes_timezone &&
     workspace_configure_hermes_login &&
     workspace_hermes_restart_dashboard &&
     workspace_hermes_restart_gateway
