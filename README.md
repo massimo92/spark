@@ -510,6 +510,11 @@ spark ws setup --hermes-password-file FILE [--hermes-user NAME]
 Spark stores only a hash of the password. Without a password Hermes is not
 published on Tailscale. Run the command again to change it.
 
+The sandbox runs in UTC, so Spark sets the time zone of this machine in Hermes
+(`timezone` in its `config.yaml`) for its scheduled tasks and its clock. It does
+so only when Hermes has none: a zone that is already set stays, also if the
+machine later moves to another one.
+
 `spark update --hermes` moves to the release that this Spark version pins: it
 copies the data, creates the sandbox again and goes back to the previous image
 if the new one does not work. OpenShell cannot start a sandbox whose container

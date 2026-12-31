@@ -11296,6 +11296,62 @@ test_hermes_keeps_the_web_search_chosen_by_the_user() {
   rm -rf "$tmp"
 }
 
+test_host_timezone_is_detected() {
+  local tmp out
+  tmp=$(mktemp -d)
+  mkdir -p "${tmp}/file" "${tmp}/link" "${tmp}/mac" "${tmp}/bad" "${tmp}/none"
+  printf 'America/Argentina/Buenos_Aires\n' > "${tmp}/file/timezone"
+  ln -s /usr/share/zoneinfo/Asia/Tokyo "${tmp}/file/localtime"
+  ln -s ../usr/share/zoneinfo/Etc/GMT+1 "${tmp}/link/localtime"
+  ln -s /var/db/timezone/zoneinfo/Europe/Madrid "${tmp}/mac/localtime"
+  printf 'n/a\n' > "${tmp}/bad/timezone"
+  ln -s /somewhere/else "${tmp}/bad/localtime"
+  out=$(bash -c '
+    source "$1"
+    fake_zone=""
+    timedatectl() { [[ -n "$fake_zone" ]] && printf "%s\n" "$fake_zone"; }
+    for dir in file link mac bad none; do workspace_host_timezone "$2/$dir" || printf "nothing\n"; done
+    fake_zone="n/a"; workspace_host_timezone "$2/mac"
+    fake_zone="UTC"; workspace_host_timezone "$2/file"
+  ' _ "$SPARK" "$tmp")
+  rm -rf "$tmp"
+  [[ "$out" == $'America/Argentina/Buenos_Aires\nEtc/GMT+1\nEurope/Madrid\nnothing\nnothing\nEurope/Madrid\nUTC' ]] ||
+    { printf '%s\n' "$out"; return 1; }
+}
+
+test_hermes_uses_the_time_zone_of_the_machine() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local out expected
+  out=$(bash -c '
+    source "$1"
+    exec 3>&1
+    fake_config="{}" fake_zone="Europe/Madrid"
+    for name in workspace_hermes_ensure_inference_provider workspace_hermes_set_inference_route \
+      workspace_configure_hermes_model workspace_configure_hermes_runtime workspace_configure_hermes_login \
+      workspace_hermes_restart_dashboard; do eval "$name() { :; }"; done
+    workspace_hermes_restart_gateway() { printf "restart\n" >&3; }
+    workspace_host_timezone() { [[ -n "$fake_zone" ]] && printf "%s\n" "$fake_zone"; }
+    workspace_hermes_config_json() { printf "%s\n" "$fake_config"; }
+    workspace_hermes_config_set() { printf "%s %s\n" "$1" "$2" >&3; }
+    try() { printf -- "- %s\n" "$1" >&3; workspace_hermes_apply_settings main >/dev/null 2>&1 || printf "failed\n" >&3; }
+    try "new hermes"
+    fake_config="{\"timezone\":\"\"}"; try "empty"
+    fake_config="{\"timezone\":\"Asia/Tokyo\"}"; try "chosen"
+    fake_config="{}"; fake_zone=""; try "no zone"
+  ' _ "$SPARK")
+  expected='- new hermes
+timezone "Europe/Madrid"
+restart
+- empty
+timezone "Europe/Madrid"
+restart
+- chosen
+restart
+- no zone
+restart'
+  [[ "$out" == "$expected" ]] || { printf '%s\n' "$out"; return 1; }
+}
+
 test_hermes_uses_the_tavily_key_of_openshell() {
   command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
   local out expected
@@ -12424,6 +12480,8 @@ run_test "workspace dashboard proxy rewrites Host on loopback" test_workspace_da
 run_test "Hermes context modes follow vLLM limit" test_hermes_context_modes_follow_vllm_limit
 run_test "Hermes web provider is DDG" test_hermes_web_provider_is_ddgs
 run_test "Hermes keeps the web search chosen by the user" test_hermes_keeps_the_web_search_chosen_by_the_user
+run_test "Host time zone is detected" test_host_timezone_is_detected
+run_test "Hermes uses the time zone of the machine" test_hermes_uses_the_time_zone_of_the_machine
 run_test "Hermes uses the Tavily key of OpenShell" test_hermes_uses_the_tavily_key_of_openshell
 run_test "Hermes session delete probe rolls back" test_hermes_session_delete_probe_is_rollback_safe
 run_test "workspace listener check allows OpenShell gateway bridge" test_workspace_listener_check_allows_only_openshell_gateway_bridge
