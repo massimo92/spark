@@ -427,7 +427,9 @@ OpenShell restricts each API bridge to Hermes. Spark also starts the Hermes mode
 with at least 64K context, vLLM automatic tool calling, and the model-specific
 parser. Hermes output and active tool schemas are capped for responsive local
 tool execution while retaining terminal, files, web, skills, memory, tasks,
-cron jobs, and delegation.
+cron jobs, and delegation. Reasoning (`agent.reasoning_effort`) and the search in
+old chats (`session_search`) are off in a new Hermes; if you turn them on in
+Hermes, `spark ws setup` and `spark ws repair` keep them.
 
 ```bash
 spark setup --full

@@ -129,7 +129,8 @@ WORKSPACE_HERMES_CONTEXT_MODE_DEFAULT="custom"
 WORKSPACE_HERMES_MAX_TOKENS_DEFAULT=512
 WORKSPACE_HERMES_REASONING_EFFORT_DEFAULT="none"
 WORKSPACE_HERMES_CLI_TOOLSETS_DEFAULT="terminal file web skills memory todo cronjob delegation"
-WORKSPACE_HERMES_CLI_TOOLSETS_DISABLED="browser code_execution vision video image_gen video_gen x_search tts context_engine session_search clarify homeassistant spotify yuanbao computer_use"
+# Toolsets in neither list, such as session_search, are left as the user has them.
+WORKSPACE_HERMES_CLI_TOOLSETS_DISABLED="browser code_execution vision video image_gen video_gen x_search tts context_engine clarify homeassistant spotify yuanbao computer_use"
 WORKSPACE_POSTGRES_IMAGE_DEFAULT="postgres:18"
 WORKSPACE_VIKUNJA_IMAGE_DEFAULT="vikunja/vikunja:latest"
 WORKSPACE_SUPERSYNC_IMAGE_DEFAULT="spark/supersync:18.15.1"

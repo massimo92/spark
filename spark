@@ -129,7 +129,8 @@ WORKSPACE_HERMES_CONTEXT_MODE_DEFAULT="custom"
 WORKSPACE_HERMES_MAX_TOKENS_DEFAULT=512
 WORKSPACE_HERMES_REASONING_EFFORT_DEFAULT="none"
 WORKSPACE_HERMES_CLI_TOOLSETS_DEFAULT="terminal file web skills memory todo cronjob delegation"
-WORKSPACE_HERMES_CLI_TOOLSETS_DISABLED="browser code_execution vision video image_gen video_gen x_search tts context_engine session_search clarify homeassistant spotify yuanbao computer_use"
+# Toolsets in neither list, such as session_search, are left as the user has them.
+WORKSPACE_HERMES_CLI_TOOLSETS_DISABLED="browser code_execution vision video image_gen video_gen x_search tts context_engine clarify homeassistant spotify yuanbao computer_use"
 WORKSPACE_POSTGRES_IMAGE_DEFAULT="postgres:18"
 WORKSPACE_VIKUNJA_IMAGE_DEFAULT="vikunja/vikunja:latest"
 WORKSPACE_SUPERSYNC_IMAGE_DEFAULT="spark/supersync:18.15.1"
@@ -17133,11 +17134,20 @@ workspace_hermes_config_model_ready() {
     >/dev/null 2>&1
 }
 
+# The reasoning effort in this Hermes config, as JSON, or nothing if Hermes would
+# not accept it. A new Hermes has none, so a valid one is a choice of the user.
+workspace_hermes_reasoning_effort() {
+  jq -c '.agent.reasoning_effort
+    | select(if type == "object" then .enabled == false or (.effort // "") != ""
+      else tostring | ascii_downcase | gsub("^\\s+|\\s+$"; "") as $effort
+        | ["none", "false", "disabled", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+        | index($effort) != null end)' <<< "$1" 2>/dev/null
+}
+
 workspace_hermes_runtime_config_ready() {
-  local max_tokens context reasoning model max_len
+  local max_tokens context model max_len current
   max_tokens=$(workspace_read_env HERMES_MAX_TOKENS 2>/dev/null || true)
   context=$(workspace_read_env HERMES_CONTEXT_LENGTH 2>/dev/null || true)
-  reasoning=$(workspace_read_env HERMES_REASONING_EFFORT 2>/dev/null || true)
   [[ "$max_tokens" =~ ^[1-9][0-9]*$ ]] || return 1
   [[ "$context" =~ ^[1-9][0-9]*$ ]] || return 1
   if [[ "$BACKEND" == "vllm" ]]; then
@@ -17146,18 +17156,16 @@ workspace_hermes_runtime_config_ready() {
     max_len=$(workspace_model_context_limit "$model" 2>/dev/null || true)
     [[ "$max_len" =~ ^[1-9][0-9]*$ && "$context" -le "$max_len" ]] || return 1
   fi
-  [[ "$reasoning" == "none" ]] || return 1
-  workspace_hermes_config_json 2>/dev/null |
-    jq -e --argjson max "$max_tokens" --argjson context "$context" --arg reasoning "$reasoning" '
-      .model.max_tokens == $max and .model.context_length == $context and
-      .agent.reasoning_effort == $reasoning' >/dev/null 2>&1
+  current=$(workspace_hermes_config_json 2>/dev/null) || return 1
+  [[ -n "$(workspace_hermes_reasoning_effort "$current")" ]] || return 1
+  jq -e --argjson max "$max_tokens" --argjson context "$context" '
+    .model.max_tokens == $max and .model.context_length == $context' <<< "$current" >/dev/null 2>&1
 }
 
 workspace_configure_hermes_runtime() {
-  local physical_model="${1:-}" max_tokens context reasoning model expected_context
+  local physical_model="${1:-}" max_tokens context reasoning model expected_context current
   max_tokens=$(workspace_read_env HERMES_MAX_TOKENS 2>/dev/null || true)
   context=$(workspace_read_env HERMES_CONTEXT_LENGTH 2>/dev/null || true)
-  reasoning=$(workspace_read_env HERMES_REASONING_EFFORT 2>/dev/null || true)
   [[ "$max_tokens" =~ ^[1-9][0-9]*$ ]] || max_tokens="$WORKSPACE_HERMES_MAX_TOKENS_DEFAULT"
   if [[ "$BACKEND" == "vllm" ]]; then
     model="$physical_model"
@@ -17169,12 +17177,16 @@ workspace_configure_hermes_runtime() {
   else
     [[ "$context" =~ ^[1-9][0-9]*$ ]] || context="$WORKSPACE_HERMES_CONTEXT_DEFAULT"
   fi
-  [[ "$reasoning" == "none" ]] || reasoning="$WORKSPACE_HERMES_REASONING_EFFORT_DEFAULT"
+  # Off by default, because reasoning uses up the short output limit. Some models
+  # cannot turn it off, so Spark keeps a valid effort that Hermes already has.
+  current=$(workspace_hermes_config_json) || return 1
+  reasoning=$(workspace_hermes_reasoning_effort "$current" || true)
+  [[ -n "$reasoning" ]] || reasoning=$(workspace_hermes_json_string "$WORKSPACE_HERMES_REASONING_EFFORT_DEFAULT")
   # Hermes deletes idle chats when it starts unless this is off.
   workspace_hermes_config_set \
     model.max_tokens "$max_tokens" \
     model.context_length "$context" \
-    agent.reasoning_effort "$(workspace_hermes_json_string "$reasoning")" \
+    agent.reasoning_effort "$reasoning" \
     sessions.auto_prune false &&
     workspace_set_env_key HERMES_CONTEXT_LENGTH "$context" &&
     workspace_configure_hermes_cli_toolsets

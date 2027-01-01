@@ -11352,6 +11352,71 @@ restart'
   [[ "$out" == "$expected" ]] || { printf '%s\n' "$out"; return 1; }
 }
 
+test_hermes_keeps_a_valid_reasoning_effort() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local out expected
+  out=$(SPARK_BACKEND=ollama bash -c '
+    source "$1"
+    exec 3>&1
+    workspace_read_env() { case "$1" in HERMES_MAX_TOKENS) printf "512\n" ;; HERMES_CONTEXT_LENGTH) printf "65536\n" ;; HERMES_REASONING_EFFORT) printf "none\n" ;; esac; }
+    workspace_set_env_key() { :; }
+    workspace_configure_hermes_cli_toolsets() { :; }
+    workspace_hermes_config_json() {
+      [[ "$fake_effort" != unreadable ]] || return 1
+      jq -cn --argjson effort "$fake_effort" "{model:{max_tokens:512,context_length:65536},agent:{reasoning_effort:\$effort}}"
+    }
+    workspace_hermes_config_set() {
+      while [[ "$#" -ge 2 ]]; do [[ "$1" != agent.reasoning_effort ]] || printf " set %s" "$2" >&3; shift 2; done
+    }
+    for fake_effort in "$@"; do
+      [[ "$fake_effort" != "$1" ]] || continue
+      printf "%s:" "$fake_effort"
+      workspace_hermes_runtime_config_ready && printf " ready" || printf " fault"
+      workspace_configure_hermes_runtime || printf " failed"
+      printf "\n"
+    done
+  ' _ "$SPARK" '"none"' '"low"' '"persistent"' '" High "' false '{"enabled":true,"effort":"fast"}' '{"enabled":false}' \
+    null '""' '"hgih"' true '{"enabled":true}' unreadable)
+  expected='"none": ready set "none"
+"low": ready set "low"
+"persistent": ready set "persistent"
+" High ": ready set " High "
+false: ready set false
+{"enabled":true,"effort":"fast"}: ready set {"enabled":true,"effort":"fast"}
+{"enabled":false}: ready set {"enabled":false}
+null: fault set "none"
+"": fault set "none"
+"hgih": fault set "none"
+true: fault set "none"
+{"enabled":true}: fault set "none"
+unreadable: fault failed'
+  [[ "$out" == "$expected" ]] || { printf '%s\n' "$out"; return 1; }
+}
+
+test_hermes_keeps_the_search_in_old_chats() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local out expected
+  out=$(bash -c '
+    source "$1"
+    exec 3>&1
+    workspace_hermes_config_json() { printf "{\"platform_toolsets\":{\"cli\":%s}}\n" "$fake_cli"; }
+    workspace_hermes_config_set() { printf "%s\n" "$2" >&3; fake_cli="$2"; }
+    workspace_hermes_exec() { printf "%s\n" "$fake_cli" | jq -r ".[] | \"  enabled  \" + ."; }
+    for fake_cli in null "[\"session_search\",\"mobile_device\",\"browser\"]"; do
+      workspace_configure_hermes_cli_toolsets
+      workspace_hermes_cli_toolsets_ready && printf "ready\n"
+    done
+    fake_cli=$(jq -c ". + [\"browser\"]" <<< "$fake_cli")
+    workspace_hermes_cli_toolsets_ready || printf "browser is a fault\n"
+  ' _ "$SPARK")
+  expected='["cronjob","delegation","file","memory","skills","terminal","todo","web"]
+ready
+["cronjob","delegation","file","memory","mobile_device","session_search","skills","terminal","todo","web"]
+ready
+browser is a fault'
+  [[ "$out" == "$expected" ]] || { printf '%s\n' "$out"; return 1; }
+}
+
 test_hermes_uses_the_tavily_key_of_openshell() {
   command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
   local out expected
@@ -12482,6 +12547,8 @@ run_test "Hermes web provider is DDG" test_hermes_web_provider_is_ddgs
 run_test "Hermes keeps the web search chosen by the user" test_hermes_keeps_the_web_search_chosen_by_the_user
 run_test "Host time zone is detected" test_host_timezone_is_detected
 run_test "Hermes uses the time zone of the machine" test_hermes_uses_the_time_zone_of_the_machine
+run_test "Hermes keeps a valid reasoning effort" test_hermes_keeps_a_valid_reasoning_effort
+run_test "Hermes keeps the search in old chats" test_hermes_keeps_the_search_in_old_chats
 run_test "Hermes uses the Tavily key of OpenShell" test_hermes_uses_the_tavily_key_of_openshell
 run_test "Hermes session delete probe rolls back" test_hermes_session_delete_probe_is_rollback_safe
 run_test "workspace listener check allows OpenShell gateway bridge" test_workspace_listener_check_allows_only_openshell_gateway_bridge
