@@ -1,0 +1,97 @@
+diff --git a/vllm/models/mistral/mistral5/nvidia/gdp.py b/vllm/models/mistral/mistral5/nvidia/gdp.py
+index 021ca9383f..b6024b525f 100644
+--- a/vllm/models/mistral/mistral5/nvidia/gdp.py
++++ b/vllm/models/mistral/mistral5/nvidia/gdp.py
+@@ -50,6 +50,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
+ )
+ from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
+ from vllm.model_executor.utils import set_weight_attrs
++from vllm.models.mistral.mistral5.quant_config import mark_bf16_checkpoint_linear
+ from vllm.models.mistral.mistral5.nvidia.gdp_decode_prep import (
+     MAX_NUM_LOGITS,
+     gdn_decode_prep,
+@@ -727,11 +728,12 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+ 
+         # q, k, v and the output gate read the same input, and so do the decay and
+         # beta logits: one GEMM per group quantizes and reads the input once.
++        mark_bf16_checkpoint_linear(f"{prefix}.wqkv_gate")
+         self.wqkv_gate = MergedColumnParallelLinear(
+             hidden_size,
+             [self.q_dim, self.k_dim, self.v_dim, self.output_dim],
+             bias=False,
+-            quant_config=None,
++            quant_config=vllm_config.quant_config,
+             prefix=f"{prefix}.wqkv_gate",
+         )
+         # Per-head decay/beta projections stay BF16: a few dozen outputs per rank
+@@ -758,13 +760,14 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+             and self.w_decay_beta.weight.dtype == torch.bfloat16
+             and hidden_size % 8 == 0
+         )
++        mark_bf16_checkpoint_linear(f"{prefix}.o_proj")
+         self.o_proj = RowParallelLinear(
+             self.output_dim,
+             hidden_size,
+             bias=False,
+             input_is_parallel=True,
+             reduce_results=reduce_results,
+-            quant_config=None,
++            quant_config=vllm_config.quant_config,
+             prefix=f"{prefix}.o_proj",
+         )
+ 
+diff --git a/vllm/models/mistral/mistral5/nvidia/model.py b/vllm/models/mistral/mistral5/nvidia/model.py
+index 0cbbdf192d..7b2eb9a1b6 100644
+--- a/vllm/models/mistral/mistral5/nvidia/model.py
++++ b/vllm/models/mistral/mistral5/nvidia/model.py
+@@ -790,6 +790,9 @@ class Mistral5ForCausalLM(
+                 config.vocab_size,
+                 soft_cap=getattr(config, "softmax_tanh_gating", None),
+             )
++            # `--quantization-config` may quantize lm_head; its logits are then
++            # computed in the model dtype and cast to fp32.
++            self.logits_processor.allow_quantized_head = True
+         else:
+             self.lm_head = PPMissingLayer()
+ 
+diff --git a/vllm/models/mistral/mistral5/nvidia/mtp.py b/vllm/models/mistral/mistral5/nvidia/mtp.py
+index e9c0df0ab2..c21052a038 100644
+--- a/vllm/models/mistral/mistral5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral5/nvidia/mtp.py
+@@ -361,6 +361,8 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
+             draft_hf_config.vocab_size,
+             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
+         )
++        # The drafter shares the target lm_head, which may be quantized.
++        self.logits_processor.allow_quantized_head = True
+ 
+     def embed_input_ids(
+         self,
+diff --git a/vllm/models/mistral/mistral5/quant_config.py b/vllm/models/mistral/mistral5/quant_config.py
+index d5a27a0baa..240e653f35 100644
+--- a/vllm/models/mistral/mistral5/quant_config.py
++++ b/vllm/models/mistral/mistral5/quant_config.py
+@@ -16,6 +16,14 @@ from vllm.model_executor.layers.quantization.base_config import (
+ from vllm.model_executor.layers.quantization.modelopt import build_linear_method
+ from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+ 
++# Linears the checkpoint stores in BF16. They keep an unquantized checkpoint
++# method, so `--quantization-config` targets can quantize them while loading.
++_BF16_CHECKPOINT_LINEARS: set[str] = set()
++
++
++def mark_bf16_checkpoint_linear(prefix: str) -> None:
++    _BF16_CHECKPOINT_LINEARS.add(prefix)
++
+ 
+ class Mistral5QuantConfig(QuantizationConfig):
+     """Packed MXFP4 routed experts, with the other linears in MXFP8 or BF16.
+@@ -53,7 +61,7 @@ class Mistral5QuantConfig(QuantizationConfig):
+         if isinstance(layer, RoutedExperts):
+             return Mxfp4MoEMethod(layer.moe_config)
+         if isinstance(layer, LinearBase):
+-            if self.mxfp8_linears:
++            if self.mxfp8_linears and prefix not in _BF16_CHECKPOINT_LINEARS:
+                 return build_linear_method(self, "MXFP8", prefix)
+             return UnquantizedLinearMethod()
+         return None

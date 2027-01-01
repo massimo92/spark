@@ -1,0 +1,100 @@
+{
+  "schema_version": 2,
+  "name": "mistral5-nano-nvfp4",
+  "description": "Mistral 5 Nano (95B-A7B) on GB10: official MXFP4 weights, with the output layer and the GDP projections quantized to NVFP4 while loading, and built-in MTP.",
+  "defaults": {
+    "target_model": {
+      "id": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "revision": "001e8a39c5a0559a4da5683056bcc5547f0a2a18"
+    },
+    "speculative_tokens": 1,
+    "vllm_args": [
+      "vllm",
+      "serve",
+      "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "--revision",
+      "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+      "--served-model-name",
+      "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "8000",
+      "--tokenizer-mode",
+      "mistral",
+      "--config-format",
+      "mistral",
+      "--load-format",
+      "mistral",
+      "--gpu-memory-utilization",
+      "0.54",
+      "--kv-cache-memory-bytes",
+      "2G",
+      "--max-model-len",
+      "131072",
+      "--max-num-seqs",
+      "8",
+      "--max-num-batched-tokens",
+      "2048",
+      "--enable-prefix-caching",
+      "--reasoning-parser",
+      "mistral",
+      "--tool-call-parser",
+      "mistral",
+      "--enable-auto-tool-choice",
+      "--reasoning-effort-map",
+      "{\"none\":\"low\",\"minimal\":\"low\",\"medium\":\"high\",\"xhigh\":\"max\"}",
+      "--override-generation-config",
+      "{\"temperature\":0.7,\"min_p\":0.005}",
+      "--limit-mm-per-prompt",
+      "{\"image\":6}",
+      "--mm-encoder-attn-backend",
+      "TORCH_SDPA",
+      "--allowed-media-domains",
+      "none.invalid",
+      "--moe-backend",
+      "humming",
+      "--kernel-config",
+      "{\"linear_backend_per_quant\":{\"mxfp8\":\"b12x\"}}",
+      "--speculative-config",
+      "{\"method\":\"mtp\",\"num_speculative_tokens\":1}",
+      "--quantization-config",
+      "{\"targets\":{\"re:.*lm_head$\":\"nvfp4_weight_only\",\"re:.*self_attn\\\\.wqkv_gate$\":\"nvfp4_weight_only\",\"re:.*model\\\\.layers\\\\.(0|1|2|4|5|6|8|9|10|11|13|14|15|16|18|19|20|21|23|24|25|26|28|29|30|31|33|34|35|37|38|39)\\\\.self_attn\\\\.o_proj$\":\"nvfp4_weight_only\"}}"
+    ]
+  },
+  "model_source": {
+    "type": "prepared",
+    "path": "model"
+  },
+  "initializer": {
+    "command": [
+      "python3",
+      "/opt/spark/initialize.py"
+    ],
+    "version": "mistral5-nano-v1",
+    "memory_gb": 4,
+    "minimum_free_disk_gb": 1,
+    "gpu": false
+  },
+  "runtime": {
+    "env": {
+      "VLLM_NO_USAGE_STATS": "1",
+      "DO_NOT_TRACK": "1",
+      "HF_HUB_DISABLE_TELEMETRY": "1",
+      "HF_HUB_OFFLINE": "1",
+      "VLLM_MEDIA_URL_ALLOW_REDIRECTS": "0"
+    }
+  },
+  "resources": {
+    "weights_gb": 54.8,
+    "runtime_overhead_gb": 5,
+    "kv_estimator": "engine"
+  },
+  "options": {},
+  "patches": [
+    {
+      "file": "patches/mistral5-online-nvfp4.patch",
+      "description": "Lets --quantization-config quantize lm_head and the GDP projections, which the checkpoint stores in BF16. Python only."
+    }
+  ]
+}
