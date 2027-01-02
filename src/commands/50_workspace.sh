@@ -5373,6 +5373,7 @@ workspace_repair() {
     return 1
   }
   workspace_reconcile_hermes_sandbox_policy || warn "Could not update the network rules of Hermes"
+  workspace_offer_hermes_models
   cmd_workspace_doctor --verbose
 }
 

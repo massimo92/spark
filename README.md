@@ -423,6 +423,12 @@ Spark sets the web search of Hermes: Tavily when OpenShell has a provider named
 DuckDuckGo otherwise. If you choose another one in Hermes, Spark keeps it until
 Hermes is recreated; it needs its own OpenShell network rule.
 
+Hermes starts with the model that you chose in the setup. Through the OpenShell
+provider `spark-models` it can also use every other model of LiteLLM: pick one in
+its model list. OpenShell keeps the key and allows only the paths that list models
+and answer. To show a list of your own, add entries under `providers` in its
+`config.yaml` with `key_env: SPARK_LITELLM_API_KEY`; Spark does not change them.
+
 OpenShell restricts each API bridge to Hermes. Spark also starts the Hermes model
 with at least 64K context, vLLM automatic tool calling, and the model-specific
 parser. Hermes output and active tool schemas are capped for responsive local

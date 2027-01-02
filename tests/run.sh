@@ -11475,6 +11475,63 @@ failed"
   [[ "$out" == "$expected" ]] || { diff <(printf '%s\n' "$expected") <(printf '%s\n' "$out"); return 1; }
 }
 
+test_hermes_can_choose_models() {
+  command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
+  local out expected
+  out=$(bash -c '
+    source "$1"
+    fake_profile="" fake_stored="" fake_attached="" fake_env="" fake_config="{}" fake_url="http://host.openshell.internal:4000/v1"
+    exec 3>&1
+    workspace_hermes_inference_base_url() { printf "%s\n" "$fake_url"; }
+    gateway_configured_port() { printf "4000\n"; }
+    gateway_managed_client_key() { printf "sk-secret\n"; }
+    workspace_openshell_providers_v2_enabled() { :; }
+    workspace_hermes_gateway_has_env() { [[ "$1" == SPARK_LITELLM_API_KEY && -n "$fake_env" ]]; }
+    workspace_restart_hermes_sandbox() { printf "restart\n" >&3; fake_env=1; }
+    workspace_hermes_restart_gateway() { :; }
+    workspace_hermes_config_json() { printf "%s\n" "$fake_config"; }
+    workspace_hermes_config_set() {
+      while [[ "$#" -ge 2 ]]; do
+        printf "%s %s\n" "$1" "$2" >&3
+        fake_config=$(jq -c --arg name "${1#providers.}" --argjson value "$2" ".providers[\$name] = \$value" <<< "$fake_config")
+        shift 2
+      done
+    }
+    openshell() {
+      [[ "$*" != *sk-secret* ]] || printf "key in the arguments\n" >&3
+      case "$*" in
+        "provider profile export "*) [[ -n "$fake_profile" ]] ;;
+        "provider profile import "*) grep -o "path: /.*[^}]" "$5" >&3; fake_profile=1 ;;
+        "provider list") [[ -z "$fake_stored" ]] || printf "spark-models  x  1\n" ;;
+        "provider create "* | "provider update "*) printf "%s %s\n" "$2" "$SPARK_LITELLM_API_KEY" >&3; fake_stored=1 ;;
+        "sandbox provider list hermes-spark") [[ -z "$fake_attached" ]] || printf "spark-models  x  1\n" ;;
+        "sandbox provider attach hermes-spark spark-models") printf "attach\n" >&3; fake_attached=1 ;;
+      esac
+    }
+    try() { printf -- "- %s\n" "$1" >&3; workspace_configure_hermes_models >/dev/null 2>&1 || printf "failed\n" >&3; }
+    try "new hermes"
+    try "again"
+    fake_config="{\"providers\":{\"mine\":{\"key_env\":\"SPARK_LITELLM_API_KEY\"},\"off\":null}}"; try "own list"
+    fake_url="http://other:4000/v1"; try "other gateway"
+  ' _ "$SPARK")
+  expected='- new hermes
+path: /v1/models
+path: /v1/chat/completions
+path: /v1/responses
+create sk-secret
+attach
+restart
+providers.spark-main {"name":"Spark main","api":"https://inference.local/v1","api_key":"openshell","discover_models":false,"models":["main"]}
+providers.spark {"name":"Spark","api":"http://host.openshell.internal:4000/v1","key_env":"SPARK_LITELLM_API_KEY"}
+- again
+update sk-secret
+- own list
+update sk-secret
+providers.spark-main {"name":"Spark main","api":"https://inference.local/v1","api_key":"openshell","discover_models":false,"models":["main"]}
+- other gateway'
+  [[ "$out" == "$expected" ]] || { diff <(printf '%s\n' "$expected") <(printf '%s\n' "$out"); return 1; }
+}
+
 test_hermes_web_provider_is_ddgs() {
   command -v jq >/dev/null 2>&1 || { printf "skip - jq not installed\n"; return 0; }
   local tmp fake_bin config policy exec_log
@@ -12550,6 +12607,7 @@ run_test "Hermes uses the time zone of the machine" test_hermes_uses_the_time_zo
 run_test "Hermes keeps a valid reasoning effort" test_hermes_keeps_a_valid_reasoning_effort
 run_test "Hermes keeps the search in old chats" test_hermes_keeps_the_search_in_old_chats
 run_test "Hermes uses the Tavily key of OpenShell" test_hermes_uses_the_tavily_key_of_openshell
+run_test "Hermes can choose any model of LiteLLM" test_hermes_can_choose_models
 run_test "Hermes session delete probe rolls back" test_hermes_session_delete_probe_is_rollback_safe
 run_test "workspace listener check allows OpenShell gateway bridge" test_workspace_listener_check_allows_only_openshell_gateway_bridge
 run_test "repair starts model with requested policy" test_repair_starts_model_with_requested_policy
