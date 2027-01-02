@@ -50,6 +50,7 @@ WORKSPACE_HERMES_SUPER_PRODUCTIVITY_PROXY_CONTAINER="spark-hermes-super-producti
 WORKSPACE_HERMES_VIKUNJA_PROVIDER="spark-vikunja"
 WORKSPACE_HERMES_TODOIST_PROVIDER="spark-todoist"
 WORKSPACE_HERMES_TAVILY_PROVIDER="spark-tavily"
+WORKSPACE_HERMES_MODELS_PROVIDER="spark-models"
 WORKSPACE_TODOIST_API_URL="https://api.todoist.com/api/v1"
 WORKSPACE_TODOIST_APP_URL="https://app.todoist.com/app"
 GATEWAY_CONFIG="${SPARK_CONFIG_DIR}/gateway.json"
@@ -14439,6 +14440,7 @@ workspace_repair() {
     return 1
   }
   workspace_reconcile_hermes_sandbox_policy || warn "Could not update the network rules of Hermes"
+  workspace_offer_hermes_models
   cmd_workspace_doctor --verbose
 }
 
@@ -17206,6 +17208,86 @@ workspace_configure_hermes_model() {
     model.default "$(workspace_hermes_json_string "$1")"
 }
 
+# inference.local answers every request with the model of its route, whatever
+# model Hermes asks for. To choose others, Hermes calls LiteLLM by its address:
+# only these paths, and OpenShell puts in the key, which Hermes never sees.
+workspace_hermes_models_attached() {
+  openshell sandbox provider list "$WORKSPACE_HERMES_SANDBOX" 2>/dev/null |
+    grep -Eq "^${WORKSPACE_HERMES_MODELS_PROVIDER}[[:space:]]"
+}
+
+workspace_hermes_models_stored() {
+  openshell provider list 2>/dev/null | grep -Eq "^${WORKSPACE_HERMES_MODELS_PROVIDER}[[:space:]]"
+}
+
+workspace_hermes_models_profile() {
+  local port="$1" type="${WORKSPACE_HERMES_MODELS_PROVIDER}-v1" dir rc=0
+  ! openshell provider profile export "$type" >/dev/null 2>&1 || return 0
+  dir=$(mktemp -d) || return 1
+  cat > "${dir}/profile.yaml" <<EOF
+id: ${type}
+display_name: Spark models
+description: LiteLLM models of this machine, chosen by Hermes
+category: other
+credentials:
+  - name: api_token
+    env_vars: [SPARK_LITELLM_API_KEY]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+endpoints:
+  - host: host.openshell.internal
+    port: ${port}
+    protocol: rest
+    enforcement: enforce
+    rules:
+      - allow: {method: GET, path: /v1/models}
+      - allow: {method: POST, path: /v1/chat/completions}
+      - allow: {method: POST, path: /v1/responses}
+binaries: ["/opt/hermes/.venv/bin/python*", "/opt/hermes/tools/python-*/bin/python3*"]
+inference_capable: false
+EOF
+  openshell provider profile import --file "${dir}/profile.yaml" >/dev/null 2>&1 || rc=1
+  rm -rf "$dir"
+  return "$rc"
+}
+
+workspace_configure_hermes_models() {
+  local base_url port key current action=(create --type "${WORKSPACE_HERMES_MODELS_PROVIDER}-v1" --name)
+  base_url=$(workspace_hermes_inference_base_url)
+  port=$(gateway_configured_port)
+  # Another LiteLLM has its own address and key: Hermes keeps the one route.
+  [[ "$base_url" == "http://host.openshell.internal:${port}/v1" ]] || return 0
+  workspace_openshell_providers_v2_enabled ||
+    openshell settings set --global --key providers_v2_enabled --value true --yes >/dev/null 2>&1 ||
+    return 1
+  workspace_hermes_models_profile "$port" && key=$(gateway_managed_client_key) || return 1
+  ! workspace_hermes_models_stored || action=(update)
+  SPARK_LITELLM_API_KEY="$key" openshell provider "${action[@]}" "$WORKSPACE_HERMES_MODELS_PROVIDER" \
+    --credential SPARK_LITELLM_API_KEY >/dev/null 2>&1 || return 1
+  workspace_hermes_models_attached ||
+    openshell sandbox provider attach "$WORKSPACE_HERMES_SANDBOX" "$WORKSPACE_HERMES_MODELS_PROVIDER" >/dev/null 2>&1 ||
+    return 1
+  if ! workspace_hermes_gateway_has_env SPARK_LITELLM_API_KEY; then
+    warn "Restarting Hermes so that it can choose models"
+    workspace_restart_hermes_sandbox && workspace_hermes_gateway_has_env SPARK_LITELLM_API_KEY || return 1
+  fi
+  # A list that already uses this key is a choice of the user.
+  current=$(workspace_hermes_config_json) || return 1
+  jq -e '[.providers[]? | objects | select(.key_env == "SPARK_LITELLM_API_KEY")] | length > 0' \
+    <<< "$current" >/dev/null 2>&1 && return 0
+  workspace_hermes_config_set providers.spark \
+    "$(jq -nc --arg api "$base_url" '{name: "Spark", api: $api, key_env: "SPARK_LITELLM_API_KEY"}')" &&
+    workspace_hermes_restart_gateway &&
+    info "Hermes can choose any model of LiteLLM"
+}
+
+# The selected model still works without this, so it never stops a setup.
+workspace_offer_hermes_models() {
+  workspace_configure_hermes_models ||
+    warn "Hermes can only use its selected model; to try again: spark ws repair"
+}
+
 # The IANA time zone of this machine, such as Europe/Madrid. The link also covers
 # macOS. Anything that does not look like a zone ("n/a", a path) is skipped.
 workspace_host_timezone() {
@@ -17751,6 +17833,7 @@ workspace_hermes_create_sandbox() {
   (umask 077; : >> "$log")
   args=(sandbox create --name "$WORKSPACE_HERMES_SANDBOX" --from "$image" --policy "$policy" --no-tty)
   ! workspace_hermes_tavily_key_stored || args+=(--provider "$WORKSPACE_HERMES_TAVILY_PROVIDER")
+  ! workspace_hermes_models_stored || args+=(--provider "$WORKSPACE_HERMES_MODELS_PROVIDER")
   nohup openshell "${args[@]}" -- /usr/local/bin/spark-hermes-start \
     "$WORKSPACE_HERMES_PORT" "$WORKSPACE_HERMES_LOCAL_PORT" "$hold" >>"$log" 2>&1 </dev/null &
   pid=$!
@@ -17950,6 +18033,7 @@ workspace_hermes_reapply() {
   local model
   model=$(workspace_read_env HERMES_MODEL 2>/dev/null || printf 'main')
   workspace_hermes_apply_settings "$model" && workspace_configure_hermes_web || return 1
+  workspace_offer_hermes_models
   case "$(workspace_task_manager)" in
     super-productivity) workspace_setup_hermes_super_productivity_access ;;
     todoist) workspace_setup_hermes_todoist_access ;;
@@ -18040,6 +18124,7 @@ workspace_setup_hermes() {
     workspace_set_env_key HERMES_ONBOARD_STATUS manual
     setup_fail "Hermes session store does not support deletion"
   else
+    workspace_offer_hermes_models
     workspace_set_env_key HERMES_ONBOARD_STATUS configured
     info "Hermes ready with ${litellm_model}"
   fi
