@@ -533,7 +533,7 @@ EOF
 }
 
 workspace_configure_hermes_models() {
-  local base_url port key current action=(create --type "${WORKSPACE_HERMES_MODELS_PROVIDER}-v1" --name)
+  local base_url port key current settings=() action=(create --type "${WORKSPACE_HERMES_MODELS_PROVIDER}-v1" --name)
   base_url=$(workspace_hermes_inference_base_url)
   port=$(gateway_configured_port)
   # Another LiteLLM has its own address and key: Hermes keeps the one route.
@@ -552,12 +552,20 @@ workspace_configure_hermes_models() {
     warn "Restarting Hermes so that it can choose models"
     workspace_restart_hermes_sandbox && workspace_hermes_gateway_has_env SPARK_LITELLM_API_KEY || return 1
   fi
-  # A list that already uses this key is a choice of the user.
+  # Without an entry of its own, inference.local would show every model of LiteLLM
+  # and answer them all with the selected one.
   current=$(workspace_hermes_config_json) || return 1
+  jq -e '.providers["spark-main"]' <<< "$current" >/dev/null 2>&1 ||
+    settings+=(providers.spark-main "$(jq -nc --arg model "$(jq -r '.model.default // "main"' <<< "$current")" '{
+      name: "Spark main", api: "https://inference.local/v1", api_key: "openshell",
+      discover_models: false, models: [$model]}')")
+  # A list that already uses this key is a choice of the user.
   jq -e '[.providers[]? | objects | select(.key_env == "SPARK_LITELLM_API_KEY")] | length > 0' \
-    <<< "$current" >/dev/null 2>&1 && return 0
-  workspace_hermes_config_set providers.spark \
-    "$(jq -nc --arg api "$base_url" '{name: "Spark", api: $api, key_env: "SPARK_LITELLM_API_KEY"}')" &&
+    <<< "$current" >/dev/null 2>&1 ||
+    settings+=(providers.spark "$(jq -nc --arg api "$base_url" \
+      '{name: "Spark", api: $api, key_env: "SPARK_LITELLM_API_KEY"}')")
+  [[ "${#settings[@]}" -gt 0 ]] || return 0
+  workspace_hermes_config_set "${settings[@]}" &&
     workspace_hermes_restart_gateway &&
     info "Hermes can choose any model of LiteLLM"
 }

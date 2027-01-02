@@ -11490,7 +11490,13 @@ test_hermes_can_choose_models() {
     workspace_restart_hermes_sandbox() { printf "restart\n" >&3; fake_env=1; }
     workspace_hermes_restart_gateway() { :; }
     workspace_hermes_config_json() { printf "%s\n" "$fake_config"; }
-    workspace_hermes_config_set() { printf "%s %s\n" "$1" "$2" >&3; fake_config="{\"providers\":{\"spark\":$2}}"; }
+    workspace_hermes_config_set() {
+      while [[ "$#" -ge 2 ]]; do
+        printf "%s %s\n" "$1" "$2" >&3
+        fake_config=$(jq -c --arg name "${1#providers.}" --argjson value "$2" ".providers[\$name] = \$value" <<< "$fake_config")
+        shift 2
+      done
+    }
     openshell() {
       [[ "$*" != *sk-secret* ]] || printf "key in the arguments\n" >&3
       case "$*" in
@@ -11515,11 +11521,13 @@ path: /v1/responses
 create sk-secret
 attach
 restart
+providers.spark-main {"name":"Spark main","api":"https://inference.local/v1","api_key":"openshell","discover_models":false,"models":["main"]}
 providers.spark {"name":"Spark","api":"http://host.openshell.internal:4000/v1","key_env":"SPARK_LITELLM_API_KEY"}
 - again
 update sk-secret
 - own list
 update sk-secret
+providers.spark-main {"name":"Spark main","api":"https://inference.local/v1","api_key":"openshell","discover_models":false,"models":["main"]}
 - other gateway'
   [[ "$out" == "$expected" ]] || { diff <(printf '%s\n' "$expected") <(printf '%s\n' "$out"); return 1; }
 }
